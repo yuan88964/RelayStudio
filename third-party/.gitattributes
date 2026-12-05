@@ -1,0 +1,4 @@
+# Keep upstream license bytes and their locked SHA256 values stable on Windows.
+cloudflared/** -text
+tunnel-client/** -text
+TUNNEL-NOTICE.md -text
