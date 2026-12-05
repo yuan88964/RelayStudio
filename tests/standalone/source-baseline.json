@@ -1,0 +1,285 @@
+{
+  "schema": 1,
+  "commit": "109d9f2e3e368b4a3a8f12e9d17fc0fa00a20449",
+  "file_count": 69,
+  "excluded_generated_count": 5,
+  "excluded_binary_count": 8,
+  "files": [
+    {
+      "path": "ConnectionManager.psm1",
+      "sha256": "315f67313cc9287464942a1dacd36ef6987255ff0395ab9a93f0c759f1405779"
+    },
+    {
+      "path": "HostBridge.ps1",
+      "sha256": "2ff669a98b1c79cc39b00b7ee7270db0200644f5185e7e86bbd7b7a237f9378c"
+    },
+    {
+      "path": "McpReadOnlyShield.py",
+      "sha256": "c98a11639a39275221b95d206d399573244fddf26b69bdc70424860a743ac7e8"
+    },
+    {
+      "path": "README.md",
+      "sha256": "8cc7cec6705d15d1b52b7da17dfe3609819b4ddc78897902ed382d96d42a7416"
+    },
+    {
+      "path": "docs/architecture.md",
+      "sha256": "01d9742eea942b673c9c4d8b0fbe31048f20c667b4a496bf73bbd4f1392cb387"
+    },
+    {
+      "path": "scripts/build-launcher.ps1",
+      "sha256": "6fd54ad8de1e5fefad9bd86dfdcb1d35d67f70c61710b40353772bfc41be2ce2"
+    },
+    {
+      "path": "scripts/build-release.ps1",
+      "sha256": "c7a97fbd035e023c6feed005fdc5dce1b61f349fd39e4f42f84ed3c25743b8cf"
+    },
+    {
+      "path": "tests/Test-ConnectionManager.ps1",
+      "sha256": "a967a190efa00fe75a0f1507865de33092600122cd4d820e612615a9d0b5d05e"
+    },
+    {
+      "path": "tests/Test-HostBridge.ps1",
+      "sha256": "62b1a7a31953f6c09eeb4b00efd8d0a25345a5fbffc98a314eb6b2bb0de32ba6"
+    },
+    {
+      "path": "tests/test_gemini_and_oauth_guard.py",
+      "sha256": "2a10b6e857906c80d1d837c051797485becfe24304a8ec79721330e1aa7ad439"
+    },
+    {
+      "path": "tests/test_shield_hub.py",
+      "sha256": "501fdb56050697520fe85081755d34fb16e294f97292359c28b96e917c1e6aa8"
+    },
+    {
+      "path": "ui-src/src/App.tsx",
+      "sha256": "f066a8e0d17b991deddaaf69bd3bda73909552cb65e9c51bcc7c47246929bb2b"
+    },
+    {
+      "path": "ui-src/src/components/Dialogs.tsx",
+      "sha256": "381fb8c3de511bf2f28db6ac42ed1a8c36fad567e0c1ddd1d0c83872f7bf5cae"
+    },
+    {
+      "path": "ui-src/src/components/GlobalSettingsPopover.tsx",
+      "sha256": "84787f5af829f441788362263b1c72d20df42ddf54ee581d8592b539ba59061e"
+    },
+    {
+      "path": "ui-src/src/components/TaskComposer.tsx",
+      "sha256": "4480c956f8b8943b2f0304c48c27ef52ef62de76d7771c3699689843699c06e9"
+    },
+    {
+      "path": "ui-src/src/components/TaskPane.tsx",
+      "sha256": "11403f8076912a5c28374ed444338b4ff8f3db35313620e4947653c4dc1f277d"
+    },
+    {
+      "path": "ui-src/src/components/TaskRail.tsx",
+      "sha256": "b8b08f62a8b3b12a109438083670657bc4ccdb466cc2d4a1c85cb95192959a93"
+    },
+    {
+      "path": "ui-src/src/components/Titlebar.tsx",
+      "sha256": "e3de02798dda4d43bbb60f7cb6c309e2fdcb6c520330911e27ea9407ab5fc6ba"
+    },
+    {
+      "path": "ui-src/src/components/TunnelHubPopover.tsx",
+      "sha256": "56f560c76111c6b758e5e99c329cc5f7d064ee09fb6acd3f5939aa2df707e204"
+    },
+    {
+      "path": "ui-src/src/services/hostBridge.ts",
+      "sha256": "f2f41db3b736f5c073692168ab91704bd34becc399b4efed337ed10c2c796b98"
+    },
+    {
+      "path": "ui-src/src/services/studioHub.ts",
+      "sha256": "295d2620b641db114edf59c3bb9d46e215728551efe2e6024bcbe6b2447a0242"
+    },
+    {
+      "path": "ui-src/src/styles/popovers-dialogs.css",
+      "sha256": "fbd72d1b0f185a3d090cafd74463a79fcc6a99df8353279c9c5ffdbf15fa9237"
+    },
+    {
+      "path": "ui-src/src/types/contracts.ts",
+      "sha256": "aa11b3c9bf8f1ddd0278b130eb7815cd232b59e3342b2ce8f9320a1a5deb8c14"
+    },
+    {
+      "path": "ui-src/src/utils/formatters.ts",
+      "sha256": "fa7785f398f18bba9ee3999353653ef282b9a9c51b84ce92adc61847e3adb244"
+    },
+    {
+      "path": "PublicTunnelReliability.ps1",
+      "sha256": "912476da008acf55c9b7145ce3d76295ec66978c8fdb29a67e45974e287859d8"
+    },
+    {
+      "path": "RelayAuthorization.py",
+      "sha256": "2310577da624417d28d309d253865f8b30fe8ae0872e28a9591c74aecda10dd5"
+    },
+    {
+      "path": "RelayAuthorizationHTTP.py",
+      "sha256": "5d4b5a8b5fa26311de28f59734318a7af7cb951657e9fc699ace507160bd9a30"
+    },
+    {
+      "path": "RelayCompat.ps1",
+      "sha256": "625da4ed276e180c4c87ae29b2777c7bed215edde322412268d1a5d47c14feb3"
+    },
+    {
+      "path": "RelayToolPolicy.py",
+      "sha256": "b3ef9f30ccadaa9009defe37422bcf04a3507d3949d8710c424750c6f085498e"
+    },
+    {
+      "path": "docs/powershell-5.1-compat-standard.md",
+      "sha256": "e8ff3baf4a8e4074c728de5122b7c4ddaa9585fa8ea5d5dcba8673cc080a5b7a"
+    },
+    {
+      "path": "docs/public-mcp-platform-baseline.md",
+      "sha256": "f7b6c00101b088ec51f9d438252fa083bc41dc2e93e5e49850cb73f418b8b311"
+    },
+    {
+      "path": "docs/public-mcp-private-transport.md",
+      "sha256": "0195f1e0273f13888775c2a32748eae74001f68a85aec0a277e506007d747c7b"
+    },
+    {
+      "path": "docs/specs/2026-11-14-public-mcp-tunnel-authorization-unattended-spec.md",
+      "sha256": "39ae46f9c3b3c1a31e455a0f346e238d432f978a3e1db14da93de7a0b5b3b315"
+    },
+    {
+      "path": "native/optional-skills.patch",
+      "sha256": "17d9e69c82b316dd7e2910f30ee86770bdd5ccedb1b3ea0217c2ba1447a83ef8"
+    },
+    {
+      "path": "scripts/Measure-FastBootstrap.ps1",
+      "sha256": "bb2460b7ee7c45dffd3469c150a75559423de9a4b896e213488369118bc43ee1"
+    },
+    {
+      "path": "scripts/Prepare-PublicMcpRecovery.ps1",
+      "sha256": "e4319c472677d43516630a73aeabce0bcff5e60d082e4e83051c4ae1039b91df"
+    },
+    {
+      "path": "scripts/build-native-core.py",
+      "sha256": "a24976680349674b65b84ed1bdb9317ed3f365ce4f0261bca8c00cf977af07e5"
+    },
+    {
+      "path": "scripts/test_public_mcp.py",
+      "sha256": "850f241a8e77a05a858b9025059429cfaf4bd07316ce9ec5e6b922545909a132"
+    },
+    {
+      "path": "tests/Run-PsTests-BothEngines.ps1",
+      "sha256": "9915827c91fc9b6f942199f277509993996ff3e62bbd51e4167a5ac94201af74"
+    },
+    {
+      "path": "tests/Test-FastBootstrapDiscovery.ps1",
+      "sha256": "ad93e4a63934cfeb2c4287a2aa2db295cef42dd0fc8e5f47997010ecdf66b022"
+    },
+    {
+      "path": "tests/Test-LauncherLegacyBoundary.ps1",
+      "sha256": "e5846e479c7872dc3ab2b1429df3a08cba442bd611e35b3700283fefd4c41a6b"
+    },
+    {
+      "path": "tests/Test-OptionalSkillStartup.ps1",
+      "sha256": "568942ff85d68c1a512c46cf9a430328ec43dfa7064d8295c012a1e264ab8ff7"
+    },
+    {
+      "path": "tests/Test-PrivateTransportLauncher.ps1",
+      "sha256": "93e05d18474a690cf3eec642ca7cf1deb209553db85bbfe266f83a47778317c7"
+    },
+    {
+      "path": "tests/Test-PublicMcpRecovery.ps1",
+      "sha256": "1527a9dfb0023b85c5c58f578aab0bfab410e2471da394ccbcf9280e3c7bff48"
+    },
+    {
+      "path": "tests/Test-PublicTunnelHost.ps1",
+      "sha256": "e571d46d9150899b9b4946e918d032c2dd372f62459bf5de905f5de3732447fb"
+    },
+    {
+      "path": "tests/Test-PublicTunnelMigrationRaces.ps1",
+      "sha256": "57ed4279ba6560f900418756b877e804570e3e2e4bee4a7d4d3f8d41351a9b3f"
+    },
+    {
+      "path": "tests/Test-PublicTunnelMissingRuntime.ps1",
+      "sha256": "45efc372c8e2fd7fd44026916b716da853daa11d8bc83a2d7c3808caa5042d59"
+    },
+    {
+      "path": "tests/Test-PublicTunnelPendingClose.ps1",
+      "sha256": "882ac77d9e2c3a92a01814e5a8520eaa4d51a80346fbefd4c43cfa98aea9ead0"
+    },
+    {
+      "path": "tests/Test-PublicTunnelPoolCache.ps1",
+      "sha256": "93ed454490b1df55b58c865eeba362b496dba954127ef454c07838a94d3e1cba"
+    },
+    {
+      "path": "tests/Test-PublicTunnelReliability.ps1",
+      "sha256": "2b4b73684a53fb12a14c1db75f0c3d26e5892beae27389f45eaaf619ff1da10c"
+    },
+    {
+      "path": "tests/Test-RpcWireContract.ps1",
+      "sha256": "c16e55086514861273f0fcb756dfe32741b8b109c14ca9eee2b2a8a48b67cf21"
+    },
+    {
+      "path": "tests/fixtures/ui-rpc-legacy-duplicate-payloads.json",
+      "sha256": "81315e60b642bf9d21dbb624e75ce38d02b8243fe2f08fc37790caf72cc03105"
+    },
+    {
+      "path": "tests/fixtures/ui-rpc-wire-payloads.json",
+      "sha256": "2fb6509adf846321e6c4d64ea7c2d7d047432d69f8b46b70d1f4be92444c4b1a"
+    },
+    {
+      "path": "tests/test_blocked_task_auto_dispatch.py",
+      "sha256": "c462ab68ca76e1cdeec71f0b8a418cd85a6e508ca78884115057273d8a13e4a4"
+    },
+    {
+      "path": "tests/test_chatgpt_web_oauth.py",
+      "sha256": "b8fc068eafa3b8187a33f727ca2914311fce7fce3c508cae6ce18007c6b3d33b"
+    },
+    {
+      "path": "tests/test_composer_and_snapshot_regressions.py",
+      "sha256": "d3343dc963ac48504fa38bcdea0eeae7ecb0cf5ca387d079e504158b63e46bbb"
+    },
+    {
+      "path": "tests/test_optional_skill_gateway.py",
+      "sha256": "093c22889d465e74b4b902ce14837474bb14de98024074e8848a1b250f3f8f39"
+    },
+    {
+      "path": "tests/test_optional_skill_mcp.py",
+      "sha256": "4372bdd7dfb1d63451407f1a4bd39b56b10724b7635c0dc694ca565627bc9095"
+    },
+    {
+      "path": "tests/test_private_mcp_native_client.py",
+      "sha256": "3ede81a580db31cb5fd0df47bd915e5cf2212a545b366585bdd1ab6cc4fc32bc"
+    },
+    {
+      "path": "tests/test_private_mcp_transport.py",
+      "sha256": "305b5ac314d66cda7b8c6135e931cfca75faede99a380b078725be534494b86a"
+    },
+    {
+      "path": "tests/test_public_mcp_harness.py",
+      "sha256": "e08f951e0bb6a201bdd47fad1e6d5e7588e73c13ab198488f006d9a8f255d7ab"
+    },
+    {
+      "path": "tests/test_public_mcp_native_core.py",
+      "sha256": "e95a17446a02b843443749ec41e8a9e071b45c718a984339fd09d0891b815211"
+    },
+    {
+      "path": "tests/test_public_mcp_shield_integration.py",
+      "sha256": "f4d904e4710698146167578e26e2cba31d8292ef8fa3400e75ffddd3b7cf5320"
+    },
+    {
+      "path": "tests/test_public_tunnel_ui.cjs",
+      "sha256": "78c308af4b3b8fe41f3e385f5fbf3487494db4e3cb04c64a55117306cf8a6af6"
+    },
+    {
+      "path": "tests/test_relay_authorization.py",
+      "sha256": "f4ab0a6441535debc5fe26a05c8f22cd017d45d22f96cc27c316e58237921869"
+    },
+    {
+      "path": "tests/test_relay_authorization_lifecycle.py",
+      "sha256": "44c8157b5cf97b0e3c88751768c931d7961548aa1197a266a7c7468805c4f71e"
+    },
+    {
+      "path": "tests/test_relay_tool_policy.py",
+      "sha256": "a8d8ee75ed7941f987b703a285535692ac0d003b5f16d69d6585055764a5f8c6"
+    },
+    {
+      "path": "tests/test_ui_composer_and_models.cjs",
+      "sha256": "137b9d15137f5a218e285dea58eb14998849079f8bf4a6d6a7564e6443f78f84"
+    },
+    {
+      "path": "ui-src/src/utils/publicTunnel.ts",
+      "sha256": "95bd7ff408e600d9d0fdac840f3156518c9b9a9f67d85ab6b73653f9d9e29156"
+    }
+  ]
+}
