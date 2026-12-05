@@ -306,7 +306,8 @@ namespace RelayStudioLauncher
                     WriteSmokeError(opts.SmokeReceiptPath, "Missing HostBridge.ps1 or ui/index.html");
                     return 1;
                 }
-                return RunLegacyWpf(opts);
+                MessageBox.Show("RelayStudio 安装不完整，请重新安装以恢复正式界面。", "RelayStudio", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
             }
 
             string wvVersion = string.Empty;
@@ -317,7 +318,8 @@ namespace RelayStudioLauncher
                     WriteSmokeError(opts.SmokeReceiptPath, "WebView2 Evergreen Runtime unavailable");
                     return 1;
                 }
-                return RunLegacyWpf(opts);
+                MessageBox.Show("缺少 Microsoft Edge WebView2 运行时。请安装 WebView2 Evergreen Runtime 后重新打开 RelayStudio：https://developer.microsoft.com/microsoft-edge/webview2/", "RelayStudio", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
             }
 
             if (opts.SmokeTest || opts.Isolated)
@@ -420,7 +422,7 @@ namespace RelayStudioLauncher
         {
             LaunchOptions opts = new LaunchOptions();
             opts.BaseDir = baseDir;
-            opts.DataRoot = Path.Combine(baseDir, "data");
+            opts.DataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RelayStudio");
             if (args == null) return opts;
 
             for (int i = 0; i < args.Length; i++)
@@ -465,7 +467,7 @@ namespace RelayStudioLauncher
                     }
                     else
                     {
-                        opts.SmokeReceiptPath = Path.Combine(opts.DataRoot, "smoke-receipt.json");
+                        opts.SmokeReceiptPath = null;
                     }
                 }
                 else if (a.StartsWith("--smoke-test=", StringComparison.OrdinalIgnoreCase))
@@ -474,6 +476,7 @@ namespace RelayStudioLauncher
                     opts.SmokeReceiptPath = Path.GetFullPath(a.Substring("--smoke-test=".Length).Trim('"'));
                 }
             }
+            if (opts.SmokeTest && string.IsNullOrEmpty(opts.SmokeReceiptPath)) opts.SmokeReceiptPath = Path.Combine(opts.DataRoot, "smoke-receipt.json");
             return opts;
         }
 
@@ -613,7 +616,7 @@ namespace RelayStudioLauncher
             {
                 try
                 {
-                    string defaultDataRoot = Path.GetFullPath(Path.Combine(opts.BaseDir, "data"))
+                    string defaultDataRoot = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RelayStudio"))
                         .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                     string requestedDataRoot = Path.GetFullPath(opts.DataRoot)
                         .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);

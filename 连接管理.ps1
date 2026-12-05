@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$DataRoot = (Join-Path $PSScriptRoot 'data'),
+    [string]$DataRoot = '',
     [switch]$Preview,
     [switch]$NoShow,
     [switch]$StartMinimized,

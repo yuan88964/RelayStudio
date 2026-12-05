@@ -70,7 +70,7 @@ function Initialize-RelayHostBridge {
     $effDataRoot = if ($DataRoot -and $DataRoot.Trim()) {
         [IO.Path]::GetFullPath($DataRoot.Trim())
     } else {
-        Join-Path $script:BaseDirectory 'data'
+        Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'RelayStudio'
     }
     [IO.Directory]::CreateDirectory($effDataRoot) | Out-Null
 
@@ -112,9 +112,9 @@ function Ensure-RelayStudioToken {
     $effDataRoot = if ($script:HostContext -and $script:HostContext.DataRoot) {
         [string]$script:HostContext.DataRoot
     } elseif ($script:BaseDirectory) {
-        Join-Path $script:BaseDirectory 'data'
+        Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'RelayStudio'
     } else {
-        Join-Path $PSScriptRoot 'data'
+        Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'RelayStudio'
     }
     [IO.Directory]::CreateDirectory($effDataRoot) | Out-Null
     $tokenPath = Join-Path $effDataRoot 'studio-local.token'

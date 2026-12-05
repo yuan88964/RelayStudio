@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 . (Join-Path $PSScriptRoot 'RelayCompat.ps1')
+. (Join-Path $PSScriptRoot 'RelayPaths.ps1')
 # N1 / A12: make sure TLS 1.2 is available to HttpWebRequest (no-op when the host uses SystemDefault).
 try { [void](Enable-Tls12) } catch { }
 
@@ -199,7 +200,9 @@ function Invoke-LocalHttpJson {
 }
 
 function New-ConnectionContext {
-    param([string]$DataRoot = (Join-Path $PSScriptRoot 'data'), [string]$ReleaseRoot = (Split-Path $PSScriptRoot -Parent), [switch]$Isolated)
+    param([string]$DataRoot = '', [string]$ReleaseRoot = $PSScriptRoot, [switch]$Isolated)
+    $paths = Resolve-RelayStudioPaths -InstallRoot $ReleaseRoot -DataRoot $DataRoot
+    $DataRoot = $paths.DataRoot
     [pscustomobject]@{
         DataRoot = [IO.Path]::GetFullPath($DataRoot)
         ReleaseRoot = [IO.Path]::GetFullPath($ReleaseRoot)
@@ -212,10 +215,12 @@ function New-ConnectionContext {
         ProfilesStorePath = Join-Path $DataRoot 'credential-profiles.json'
         TaskArchivesPath = Join-Path $DataRoot 'task-archives.json'
         WindowLayoutPath = Join-Path $DataRoot 'window-layout.json'
-        TasksRoot = ''
-        ShieldScriptPath = Join-Path $PSScriptRoot 'McpReadOnlyShield.py'
-        LegacyKeyPath = if ($Isolated) { '' } else { Join-Path $ReleaseRoot 'openai-tunnel-key.dpapi' }
-        LegacyProfilePath = if ($Isolated) { '' } else { Join-Path $ReleaseRoot 'tunnel\profiles\local-coding-agent.yaml' }
+        TasksRoot = $paths.TasksRoot
+        EngineHome = $paths.EngineHome
+        WorkspaceDir = $paths.WorkspaceDir
+        ShieldScriptPath = Join-Path $paths.InstallRoot 'McpReadOnlyShield.py'
+        LegacyKeyPath = ''
+        LegacyProfilePath = ''
         Isolated = [bool]$Isolated
     }
 }
@@ -231,30 +236,16 @@ function ConvertTo-TunnelId {
 
 function Get-DefaultConnectionSettings {
     param($Context)
-    $relRoot = if ($Context -and $Context.PSObject.Properties['ReleaseRoot'] -and $Context.ReleaseRoot) { [string]$Context.ReleaseRoot } elseif ($PSScriptRoot) { Split-Path $PSScriptRoot -Parent } else { '' }
+    $relRoot = if ($Context -and $Context.PSObject.Properties['ReleaseRoot'] -and $Context.ReleaseRoot) { [string]$Context.ReleaseRoot } elseif ($PSScriptRoot) { $PSScriptRoot } else { '' }
     $legProf = if ($Context -and $Context.PSObject.Properties['LegacyProfilePath'] -and $Context.LegacyProfilePath) { [string]$Context.LegacyProfilePath } else { '' }
-    $root = if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'bin\relaystudio-core.exe'))) {
-        $PSScriptRoot
-    } elseif ($relRoot -and (Test-Path -LiteralPath (Join-Path $relRoot 'bin\relaystudio-core.exe'))) {
-        $relRoot
-    } elseif ($PSScriptRoot) {
-        $PSScriptRoot
-    } else {
-        Join-Path $env:LOCALAPPDATA 'RelayStudio'
-    }
+    $root = $relRoot
     $id = ''; $base = 'https://api.openai.com'
     if ($legProf -and (Test-Path -LiteralPath $legProf)) {
         $text = Read-Utf8File -Path $legProf
         if ($text -match 'tunnel_id:\s*"?([^"\s]+)') { $id = $Matches[1] }
         if ($text -match 'base_url:\s*"?([^"\s]+)') { $base = $Matches[1] }
     }
-    $tunBin = if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'bin\tunnel-client.exe'))) {
-        Join-Path $PSScriptRoot 'bin\tunnel-client.exe'
-    } elseif ($relRoot -and (Test-Path -LiteralPath (Join-Path $relRoot 'bin\tunnel-client.exe'))) {
-        Join-Path $relRoot 'bin\tunnel-client.exe'
-    } elseif ($relRoot) {
-        Join-Path $relRoot 'tunnel\tunnel-client.exe'
-    } else { '' }
+    $tunBin = Join-Path $relRoot 'bin\tunnel-client.exe'
     [pscustomobject]@{
         schema_version = 1; tunnel_id = $id; api_base_url = $base
         runtime_root = $root; tunnel_client = $tunBin
@@ -849,43 +840,8 @@ function Stop-OwnedProcessByTicks {
 
 function Resolve-ShieldRuntimePaths {
     param($Context, $Settings = $null)
-    $dataRoot = if ($Context -and $Context.DataRoot) { Resolve-FullPath $Context.DataRoot } else { '' }
-    $tasksRoot = ''
-    if ($Context -and ($Context.PSObject.Properties.Name -contains 'TasksRoot') -and $Context.TasksRoot) {
-        $tasksRoot = Resolve-FullPath $Context.TasksRoot
-    } elseif ($Context -and (-not $Context.Isolated) -and $Settings -and ($Settings.PSObject.Properties.Name -contains 'runtime_root') -and $Settings.runtime_root) {
-        foreach ($cand in @(
-            (Join-Path $Settings.runtime_root 'engine-data\tasks'),
-            (Join-Path $Settings.runtime_root 'data\tasks'),
-            $(if ($PSScriptRoot) { Join-Path $PSScriptRoot 'engine-data\tasks' } else { '' })
-        )) {
-            if ($cand -and (Test-Path -LiteralPath $cand)) { $tasksRoot = Resolve-FullPath $cand; break }
-        }
-        if (-not $tasksRoot) {
-            $tasksRoot = Resolve-FullPath (Join-Path $Settings.runtime_root 'engine-data\tasks')
-        }
-    } elseif ($Context -and (-not $Context.Isolated) -and $PSScriptRoot) {
-        $tasksRoot = Resolve-FullPath (Join-Path $PSScriptRoot 'engine-data\tasks')
-    } elseif ($dataRoot) {
-        $tasksRoot = Resolve-FullPath (Join-Path $dataRoot 'tasks')
-    }
-
-    $activityFile = if ($dataRoot) { Resolve-FullPath (Join-Path (Join-Path $dataRoot 'logs') 'shield-activity.json') } else { '' }
-    $workspaceDir = ''
-    if ($Settings -and ($Settings.PSObject.Properties.Name -contains 'runtime_root') -and $Settings.runtime_root) {
-        $workspaceDir = Resolve-FullPath (Join-Path $Settings.runtime_root 'workspace')
-    } elseif ($Context -and $Context.ReleaseRoot) {
-        $workspaceDir = Resolve-FullPath (Join-Path $Context.ReleaseRoot 'workspace')
-    } elseif ($PSScriptRoot) {
-        $workspaceDir = Resolve-FullPath (Join-Path $PSScriptRoot 'workspace')
-    }
-
-    return [pscustomobject]@{
-        DataRoot     = $dataRoot
-        TasksRoot    = $tasksRoot
-        ActivityFile = $activityFile
-        WorkspaceDir = $workspaceDir
-    }
+    $paths = Resolve-RelayStudioPaths -InstallRoot $Context.ReleaseRoot -DataRoot $Context.DataRoot -Settings $Settings
+    return $paths
 }
 
 function Get-PrivateShieldRegistryKey {
@@ -1056,8 +1012,12 @@ function Resolve-PythonExePath {
             }
         }
         if ($NoThrow) { return '' }
-        throw '未检测到可用的 Python 3.11+ 环境（已跳过微软商店空壳别名），请先安装官方 Python 3.11+ 并勾选 Add to PATH。'
+        throw '未找到 RelayStudio 随附的 Python 运行时。请重新安装 RelayStudio，或在高级设置中指定可用的 Python。'
     }
+
+    $installRoot = if ($Settings -and $Settings.PSObject.Properties['runtime_root'] -and $Settings.runtime_root) { [string]$Settings.runtime_root } else { $PSScriptRoot }
+    $bundledPython = Join-Path $installRoot 'bin/python/python.exe'
+    if (Test-IsUsablePythonBinary $bundledPython) { return [IO.Path]::GetFullPath($bundledPython) }
 
     if ($Settings -and $Settings.PSObject.Properties['python_path'] -and $Settings.python_path) {
         $customPy = ([string]$Settings.python_path).Trim()
@@ -1066,44 +1026,8 @@ function Resolve-PythonExePath {
         }
     }
 
-    foreach ($cmdObj in @(Get-Command python.exe -All -ErrorAction SilentlyContinue)) {
-        $src = if ($cmdObj.PSObject.Properties['Source'] -and $cmdObj.Source) { [string]$cmdObj.Source } elseif ($cmdObj.PSObject.Properties['Path'] -and $cmdObj.Path) { [string]$cmdObj.Path } else { '' }
-        if (Test-IsUsablePythonBinary $src) {
-            return $src
-        }
-    }
-
-    $globPatterns = New-Object 'System.Collections.Generic.List[string]'
-    if ($env:LOCALAPPDATA) {
-        [void]$globPatterns.Add((Join-Path $env:LOCALAPPDATA 'Programs\Python\Python*\python.exe'))
-    }
-    if (${env:ProgramFiles}) {
-        [void]$globPatterns.Add((Join-Path ${env:ProgramFiles} 'Python*\python.exe'))
-    }
-    if (${env:ProgramFiles(x86)}) {
-        [void]$globPatterns.Add((Join-Path ${env:ProgramFiles(x86)} 'Python*\python.exe'))
-    }
-    [void]$globPatterns.Add('C:\Python*\python.exe')
-    [void]$globPatterns.Add('D:\Python*\python.exe')
-
-    foreach ($pat in $globPatterns) {
-        $foundFiles = @(Get-ChildItem -Path $pat -File -ErrorAction SilentlyContinue | Sort-Object FullName -Descending)
-        foreach ($ff in $foundFiles) {
-            if (Test-IsUsablePythonBinary $ff.FullName) {
-                return $ff.FullName
-            }
-        }
-    }
-
-    foreach ($pyCmd in @(Get-Command py.exe -All -ErrorAction SilentlyContinue)) {
-        $src = if ($pyCmd.PSObject.Properties['Source'] -and $pyCmd.Source) { [string]$pyCmd.Source } elseif ($pyCmd.PSObject.Properties['Path'] -and $pyCmd.Path) { [string]$pyCmd.Path } else { '' }
-        if (Test-IsUsablePythonBinary $src) {
-            return $src
-        }
-    }
-
     if ($NoThrow) { return '' }
-    throw '未检测到可用的 Python 3.11+ 环境（已跳过微软商店空壳别名），请先安装官方 Python 3.11+ 并勾选 Add to PATH。'
+    throw '未找到 RelayStudio 随附的 Python 运行时。请重新安装 RelayStudio，或在高级设置中指定可用的 Python。'
 }
 
 function Get-PythonLauncherPath {
@@ -1409,8 +1333,9 @@ function Start-OfficialCoreIfNeeded {
     if ($standaloneCore) {
         try {
             $rootDir = Split-Path (Split-Path $standaloneCore -Parent) -Parent
-            $engineHome = Join-Path $rootDir 'engine-data'
-            $wsDir = Join-Path $rootDir 'workspace'
+            $runtimePaths = Resolve-ShieldRuntimePaths -Context $Context -Settings $Settings
+            $engineHome = $runtimePaths.EngineHome
+            $wsDir = $runtimePaths.WorkspaceDir
             $logsDir = Join-Path $Context.DataRoot 'logs'
             [IO.Directory]::CreateDirectory($engineHome) | Out-Null
             [IO.Directory]::CreateDirectory($wsDir) | Out-Null
@@ -2801,20 +2726,7 @@ function Remove-ArchivedTaskSession {
             CleanedState = $true
         }
     }
-    $tasksDir = ''
-    if ($Context.PSObject.Properties.Name -contains 'TasksRoot' -and $Context.TasksRoot) {
-        $tasksDir = $Context.TasksRoot
-    } elseif (-not $Context.Isolated -and $Settings -and ($Settings.PSObject.Properties.Name -contains 'runtime_root') -and $Settings.runtime_root) {
-        foreach ($cand in @(
-            (Join-Path $Settings.runtime_root 'engine-data\tasks'),
-            (Join-Path $Settings.runtime_root 'data\tasks'),
-            $(if ($PSScriptRoot) { Join-Path $PSScriptRoot 'engine-data\tasks' } else { '' })
-        )) {
-            if ($cand -and (Test-Path -LiteralPath $cand)) { $tasksDir = $cand; break }
-        }
-    } elseif (-not $Context.Isolated -and $PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine-data\tasks'))) {
-        $tasksDir = Join-Path $PSScriptRoot 'engine-data\tasks'
-    }
+    $tasksDir = (Resolve-ShieldRuntimePaths -Context $Context -Settings $Settings).TasksRoot
 
     $purgedTaskFile = $false
     if ($tasksDir -and (Test-Path -LiteralPath $tasksDir)) {
@@ -5422,18 +5334,8 @@ function ConvertTo-LocalDateTimeOffset {
 
 function Get-RelayTasks {
     param($Context, $Settings = $null)
-    $tasksDir = ''
-    if ($Context.PSObject.Properties.Name -contains 'TasksRoot' -and $Context.TasksRoot) {
-        $tasksDir = $Context.TasksRoot
-    } elseif (-not $Context.Isolated -and $Settings -and ($Settings.PSObject.Properties.Name -contains 'runtime_root') -and $Settings.runtime_root) {
-        foreach ($cand in @(
-            (Join-Path $Settings.runtime_root 'engine-data\tasks'),
-            (Join-Path $Settings.runtime_root 'data\tasks'),
-            $(if ($PSScriptRoot) { Join-Path $PSScriptRoot 'engine-data\tasks' } else { '' })
-        )) {
-            if ($cand -and (Test-Path -LiteralPath $cand)) { $tasksDir = $cand; break }
-        }
-    }
+    $tasksDir = (Resolve-ShieldRuntimePaths -Context $Context -Settings $Settings).TasksRoot
+
     if (-not $tasksDir -or -not (Test-Path -LiteralPath $tasksDir)) { return @() }
     $tasks = @(foreach ($file in @(Get-ChildItem -LiteralPath $tasksDir -Filter 'tsk_*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 10)) {
         try {
@@ -6769,7 +6671,7 @@ function Set-AcpConcurrencyLimit {
     Write-AtomicConnectionText $Context.SettingsPath (ConvertTo-Json -InputObject $settings -Depth 32)
 
     # Sync to official control-panel-settings.json if present
-    $cpPath = if ($settings.runtime_root) { Join-Path $settings.runtime_root 'control-panel-settings.json' } else { '' }
+    $cpPath = Join-Path (Resolve-ShieldRuntimePaths -Context $Context -Settings $settings).EngineHome 'control-panel-settings.json'
     if ($cpPath -and (Test-Path -LiteralPath $cpPath)) {
         try {
             $cpObj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $cpPath)
@@ -6921,10 +6823,7 @@ function Get-DetectedCliAgents {
         if ($ed -and -not $searchDirs.Contains($ed)) { [void]$searchDirs.Add($ed) }
     }
     foreach ($fixedDir in @(
-        'D:\Dev\npm-global',
-        $(if ($env:APPDATA) { Join-Path $env:APPDATA 'npm' } else { '' }),
-        'D:\Dev\antigravity-cli\bin',
-        'D:\workbuddy'
+        $(if ($env:APPDATA) { Join-Path $env:APPDATA 'npm' } else { '' })
     )) {
         if ($fixedDir -and -not $searchDirs.Contains($fixedDir)) { [void]$searchDirs.Add($fixedDir) }
     }
@@ -7126,7 +7025,7 @@ function Set-CoreEngineConfig {
     Write-AtomicConnectionText $Context.SettingsPath (ConvertTo-Json -InputObject $settings -Depth 32)
 
     # Sync to legacy control-panel-settings.json if present
-    $cpPath = if ($settings.runtime_root) { Join-Path $settings.runtime_root 'control-panel-settings.json' } else { '' }
+    $cpPath = Join-Path (Resolve-ShieldRuntimePaths -Context $Context -Settings $settings).EngineHome 'control-panel-settings.json'
     if ($cpPath -and (Test-Path -LiteralPath $cpPath)) {
         try {
             $cpObj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $cpPath)
