@@ -4,8 +4,8 @@
 
 **面向 ChatGPT · Gemini · Claude 桌面端与网页端的本地长程开发接力工作台**
 
-[![Release](https://img.shields.io/badge/Release-v1.4.0%20Portable-2563EB?style=flat-square)](https://github.com/yuan88964/RelayStudio/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](#快速开始quickstart)
+[![Release](https://img.shields.io/badge/Release-v1.5.0--rc.1%20MSI-2563EB?style=flat-square)](https://github.com/yuan88964/RelayStudio/releases/tag/v1.5.0-rc.1)
+[![Platform](https://img.shields.io/badge/Target-Windows%20x64-0078D6?style=flat-square)](#快速开始quickstart)
 [![Architecture](https://img.shields.io/badge/Engine-Loopback%20MCP%20%2B%20OAuth2.1%20%2B%20MV3-16A34A?style=flat-square)](docs/architecture.md)
 [![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0F172A?style=flat-square)](https://linux.do/)
@@ -84,17 +84,19 @@ RelayStudio 将**会话窗口视为随时可替换的临时执行器，将本地
 
 ## 快速开始（Quickstart）
 
-> **分支说明：** 以下下载链接和系统 Python 要求描述的是已公开的 v1.4.0 便携版，不是本分支的新版安装程序。本分支已构建 1.5.0 的 Windows x64 安装候选，尚未通过干净 Windows 验收，也没有作为正式版发布。安装包自带 Python、核心与扩展，不要求用户安装开发环境。首次安装与配置见[独立安装版说明](docs/windows-installer.md)。
+> **Windows x64 安装包：** [下载 RelayStudio 1.5.0 MSI](https://github.com/yuan88964/RelayStudio/releases/download/v1.5.0-rc.1/RelayStudio-1.5.0-windows-x64.msi)，或在[发行页](https://github.com/yuan88964/RelayStudio/releases/tag/v1.5.0-rc.1)取得 SHA-256 校验文件。普通用户不需要下载源码或安装 Python、Node、Go。首次安装与配置见[独立安装版说明](docs/windows-installer.md)。
+>
+> **验证状态：** 这是公开预发布版。已离线核对安装包内容；尚未在干净 Windows 桌面实测安装、升级、卸载或三个平台分别保存配置后重开。真实平台端到端连接不在本次验证范围内。
 
 
-### 1. 环境要求与发行包准备
+### 1. 旧版 v1.4.0 便携包的环境要求（不适用于新版 MSI）
 
 - **操作系统**：Windows 10 / 11 x64（内置 Windows PowerShell 5.1 与 .NET Framework 4.8）。
 - **基础依赖**：
   - **Python 3.11+**（必需，用于运行本地 `:8766` 桥接中枢 `McpReadOnlyShield.py`，仅依赖标准库）。
   - **Node.js 20+**（可选，仅在本地调用 `@agentclientprotocol/codex-acp` 或 `@agentclientprotocol/claude-agent-acp` 子代理时需要）。
 - **下载解压（提供「完整内置版」与「纯净路由版」双版本，无需本地编译）**：
-  前往 [**GitHub Releases (v1.4.0 Latest)**](https://github.com/yuan88964/RelayStudio/releases/latest) 按需选择其一下载解压即可双击 `RelayStudio.exe` 运行（附带 [`SHA256SUMS.txt`](https://github.com/yuan88964/RelayStudio/releases/download/v1.4.0/SHA256SUMS.txt) 校验单）：
+  前往 [**GitHub Releases（旧版 v1.4.0）**](https://github.com/yuan88964/RelayStudio/releases/tag/v1.4.0) 按需选择其一下载解压即可双击 `RelayStudio.exe` 运行（附带 [`SHA256SUMS.txt`](https://github.com/yuan88964/RelayStudio/releases/download/v1.4.0/SHA256SUMS.txt) 校验单）：
   1. **完整内置版（推荐开箱即用）**：[**`RelayStudio-v1.4.0-win-x64-portable.zip`**](https://github.com/yuan88964/RelayStudio/releases/download/v1.4.0/RelayStudio-v1.4.0-win-x64-portable.zip) — 已内含编译好的 `RelayStudio.exe`、`bin/relaystudio-core.exe`、`bin/cloudflared.exe`、`bin/tunnel-client.exe`、WebView2 组件、浏览器扩展，以及预挂载至 `engine-data/` 的默认全局规则 [`AGENTS.md`](builtin-skills/AGENTS.md) 与 16 项工程及图解技能包（[`builtin-skills/`](builtin-skills)）。
   2. **纯净路由版**：[RelayStudio-v1.4.0-win-x64-pure-portable.zip](https://github.com/yuan88964/RelayStudio/releases/download/v1.4.0/RelayStudio-v1.4.0-win-x64-pure-portable.zip)。不内置预设规则或技能。使用本仓新版核心时，可按[本地扩展配置](docs/architecture.md)指定外部技能目录，不必为 MCP 手动创建目录链接。
 
@@ -114,7 +116,7 @@ RelayStudio 将**会话窗口视为随时可替换的临时执行器，将本地
 
 - **使用 Chrome / Edge 浏览器（支持 ChatGPT · Gemini · Claude）**：打开 `chrome://extensions` 或 `edge://extensions` 开启「开发者模式」，点击「加载已解压的扩展程序」并选择解压目录内的 **`browser-bridge`** 文件夹（或下载独立扩展包 [`relaystudio-browser-bridge-v1.4.0.zip`](https://github.com/yuan88964/RelayStudio/releases/download/v1.4.0/relaystudio-browser-bridge-v1.4.0.zip) 解压加载），随后刷新 [`chatgpt.com`](https://chatgpt.com/)、[`gemini.google.com`](https://gemini.google.com/) 或 [`claude.ai`](https://claude.ai/) 页面即可在宿主下拉列表中看到对应浏览器配置。
 - **使用 ChatGPT 桌面端（Windows 官方客户端）**：无需额外插件，首次点击「打开宿主窗口」或发起任务时，RelayStudio 会通过桌面包身份自动携带调试端口拉起客户端。
-- **在网页端启用 MCP 工具**：点击各平台胶囊底部的 **「配置 MCP 工具 ↗」**（直达 ChatGPT `Settings → Connectors`、Gemini 开发者模式 `gemini.google.com/devmode` 或 Claude `claude.ai/settings/connectors`），粘贴复制好的公网隧道 `/mcp` 地址（若页面询问口令可填默认 `relaystudio`）完成一键 OAuth 2.1 授权，并在聊天输入框工具菜单中启用。
+- **在网页端启用 MCP 工具**：点击各平台胶囊底部的 **「配置 MCP 工具 ↗」**（直达 ChatGPT `Settings → Connectors`、Gemini 开发者模式 `gemini.google.com/devmode` 或 Claude `claude.ai/settings/connectors`），粘贴复制好的公网隧道 `/mcp` 地址，按平台提示及本机已有的授权流程完成连接，并在聊天输入框工具菜单中启用。
 
 ### 4. 启动长程任务
 
