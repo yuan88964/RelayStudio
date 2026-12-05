@@ -327,7 +327,8 @@ def check_static_references(files, receipt):
         if library:
             try:
                 with zipfile.ZipFile(io.BytesIO(library)) as archive:
-                    if 'encodings/__init__.py' not in archive.namelist():
+                    names = set(archive.namelist())
+                    if not ({'encodings/__init__.py', 'encodings/__init__.pyc'} & names):
                         raise ValueError('encodings package missing')
             except (ValueError, zipfile.BadZipFile) as error:
                 issues.append(issue('PYTHON_STDLIB_INVALID', str(error)))

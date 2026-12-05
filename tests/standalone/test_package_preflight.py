@@ -239,6 +239,14 @@ class ReceiptChecks(unittest.TestCase):
         _, layers = self.fixture.write()
         self.assertIn('PYTHON_RUNTIME_INCOMPLETE', codes(layers))
 
+    def test_official_embedded_bytecode_only_stdlib(self):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w') as archive:
+            archive.writestr('encodings/__init__.pyc', b'\xf3\r\r\n' + bytes(16))
+        self.fixture.files['bin/python/python313.zip'] = stream.getvalue()
+        _, layers = self.fixture.write()
+        self.assertNotIn('PYTHON_STDLIB_INVALID', codes(layers))
+
     def test_invalid_python_stdlib_blocks(self):
         self.fixture.files['bin/python/python313.zip'] = b'not ZIP'
         _, layers = self.fixture.write()
