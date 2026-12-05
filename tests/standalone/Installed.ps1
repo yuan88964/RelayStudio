@@ -30,7 +30,7 @@ CheckedMsi $inputMsi $machinePlan.candidate_sha256
 $phase=Read-Host 'On a new guest snapshot enter Fresh or Upgrade'
 Assert-Standalone ($phase -cin @('Fresh','Upgrade')) 'Choose a valid test phase.'
 $platformCase=if($phase -ceq 'Fresh') { Read-Host 'On this clean snapshot test only chatgpt, gemini or claude' } else {'all'}
-Assert-Standalone ($platformCase -cin @('chatgpt','gemini','claude','all')) 'Choose a valid platform case.'
+Assert-Standalone (($phase -ceq 'Upgrade' -and $platformCase -ceq 'all') -or ($phase -ceq 'Fresh' -and $platformCase -cin @('chatgpt','gemini','claude'))) 'Fresh requires exactly one platform; Upgrade verifies all three.'
 $testedPlatforms=if($platformCase -ceq 'all') {@('chatgpt','gemini','claude')} else {@($platformCase)}
 $root=Join-Path $env:LOCALAPPDATA 'Programs\RelayStudio'
 Assert-Standalone ($root -match '[\u3400-\u9fff]' -and $root.Contains(' ')) 'Prepare a clean guest standard account with a CJK character and space in its actual profile directory.'
