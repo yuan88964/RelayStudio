@@ -1,3 +1,4 @@
+import { LocalConfiguration } from './LocalConfiguration';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type {
   AutoArchiveMode,
@@ -508,7 +509,7 @@ export function GlobalSettingsPopover({
       }
       resetTunnelForm();
       void hostRpc('set_unsaved_edits', { dirty: false }).catch(() => {});
-      onToast(`✓ 已保存隧道配置「${cleanName}」`, 'success');
+      onToast(`已保存隧道配置「${cleanName}」，尚未验证平台连接`, 'success');
     } catch (err) {
       onToast(friendlyHostError(err), 'error');
     } finally {
@@ -926,6 +927,7 @@ export function GlobalSettingsPopover({
           hidden={activeSettingsTab !== 'general'}
         >
           <div className="gs-panel-stack">
+            {open && activeSettingsTab === 'general' && <LocalConfiguration onToast={onToast} />}
             {/* Group 1: 任务与网页接力 */}
             <div className="gs-section-card">
               <div className="gs-section-heading">任务与网页接力</div>

@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+const source = readFileSync(new URL('../src/utils/localConfiguration.ts', import.meta.url), 'utf8');
+const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ES2022 } }).outputText;
+const { describeWorkspace } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+assert.equal(describeWorkspace('', false), '尚未选择项目目录，请选择后保存。');
+assert.equal(describeWorkspace('C:\\missing', false), '已保存的目录不存在，请重新选择。不会自动改用其他目录。');
+assert.equal(describeWorkspace('C:\\项目 空间', true), '项目目录已保存；不会移动或删除原有项目。');
+console.log('PASS Local configuration UI branches: 3 assertions');

@@ -1895,6 +1895,26 @@ namespace RelayStudioLauncher
                 return;
             }
 
+            if (string.Equals(method, "pick_workspace", StringComparison.OrdinalIgnoreCase))
+            {
+                using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+                {
+                    dlg.Description = "选择项目工作区（不会移动或删除原有项目）";
+                    dlg.ShowNewFolderButton = true;
+                    if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(dlg.SelectedPath))
+                    {
+                        Dictionary<string, object> cancelledRes = new Dictionary<string, object>();
+                        cancelledRes["cancelled"] = true;
+                        PostRpcSuccess(id, cancelledRes);
+                        return;
+                    }
+                    if (rpcParams == null) rpcParams = new Dictionary<string, object>();
+                    rpcParams["path"] = dlg.SelectedPath;
+                    msg["params"] = rpcParams;
+                    rawJson = _json.Serialize(msg);
+                }
+            }
+
             if (string.Equals(method, "pick_and_add_cli_agent", StringComparison.OrdinalIgnoreCase))
             {
                 string suppliedPath = string.Empty;

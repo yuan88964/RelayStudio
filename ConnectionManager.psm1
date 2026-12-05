@@ -1996,6 +1996,7 @@ function Save-ConnectionProfile {
         'apikey'
     }
     if ($effPlatform -notin $script:AllowedPlatforms) { throw '不支持的平台标识。' }
+    if ($effPlatform -eq 'chatgpt' -and $effKind -ne 'tunnel') { throw 'ChatGPT 只接受专用反向隧道配置。' }
     if ($effPlatform -ne 'chatgpt') { $effKind = 'public_tunnel' }
     $cleanTun = if ($effKind -eq 'tunnel' -and $TunnelId.Trim()) { ConvertTo-TunnelId $TunnelId } else { '' }
     $cleanKey = $ApiKey.Trim()

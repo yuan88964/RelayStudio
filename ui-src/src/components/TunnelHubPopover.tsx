@@ -450,8 +450,8 @@ export function TunnelHubPopover({
       void hostRpc('set_unsaved_edits', { dirty: false }).catch(() => {});
       onToast(
         chatgptRunning
-          ? '已保存配置（点击右下角连接生效）'
-          : '已保存配置',
+          ? '已保存配置，尚未验证本次修改（点击连接生效）'
+          : '已保存配置，尚未验证平台连接',
         'success'
       );
     } catch (err) {

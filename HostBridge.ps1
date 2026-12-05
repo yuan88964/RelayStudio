@@ -884,6 +884,39 @@ function Get-RelayHostInfraBundle {
     })
 }
 
+# Local settings intentionally avoid runtime discovery, network probes and service startup.
+function Get-RelayLocalConfiguration {
+    $settings = Read-ConnectionSettings $script:HostContext
+    $workspace = if ($settings.PSObject.Properties['workspace_directory']) { [string]$settings.workspace_directory } else { '' }
+    [pscustomobject]@{
+        workspace = $workspace
+        workspaceExists = [IO.Directory]::Exists($workspace)
+        extensionDirectory = Join-Path $script:BaseDirectory 'browser-bridge'
+        profiles = ConvertTo-SafeProfilesBundle (Get-ConnectionProfiles $script:HostContext $settings)
+        platformVerified = $false
+    }
+}
+
+function Save-RelayWorkspace {
+    param([string]$Path)
+    # Validate only the newly selected root; an old missing root must not block repair.
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))' -or -not [IO.Directory]::Exists($Path)) {
+        throw '请选择已存在的完整绝对目录作为工作区。'
+    }
+    $selected = [IO.Path]::GetFullPath($Path)
+    $lock = [IO.File]::Open((Join-Path $script:HostContext.DataRoot 'save.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $settings = Read-ConnectionSettings $script:HostContext
+        if (Test-Path -LiteralPath $script:HostContext.SettingsPath) {
+            $settings = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $script:HostContext.SettingsPath)
+        }
+        $settings | Add-Member -NotePropertyName workspace_directory -NotePropertyValue $selected -Force
+        Write-AtomicConnectionText $script:HostContext.SettingsPath (ConvertTo-Json -InputObject $settings -Depth 32)
+        $script:HostContext.WorkspaceDir = $selected
+    } finally { $lock.Dispose() }
+    return (Get-RelayLocalConfiguration)
+}
+
 function Invoke-RelayHostRpcObject {
     param(
         [string]$Method,
@@ -893,6 +926,13 @@ function Invoke-RelayHostRpcObject {
     $normMethod = ([string]$Method).Trim()
 
     switch ($normMethod) {
+        'get_local_configuration' { return (Get-RelayLocalConfiguration) }
+        'save_workspace' { return (Save-RelayWorkspace -Path ([string](Get-RpcParam $Params @('path') ''))) }
+        'pick_workspace' {
+            $path = [string](Get-RpcParam $Params @('path') '')
+            if (-not $path) { return [pscustomobject]@{cancelled=$true} }
+            return (Save-RelayWorkspace -Path $path)
+        }
         'get_fast_bootstrap' {
             Ensure-RelayStudioToken
             $script:DisplaySummaryCache = $null
@@ -1078,6 +1118,9 @@ function Invoke-RelayHostRpcObject {
 
             $savedState = Save-ConnectionProfile @saveArgs
             $savedId = [string]$savedState.LastSavedProfileId
+            if ($script:HostContext.Isolated) {
+                return [pscustomobject]@{configurationSaved=$true; platformVerified=$false; profiles=(ConvertTo-SafeProfilesBundle $savedState)}
+            }
             if ($connectNow -and (-not $script:HostContext.Isolated)) {
                 $savedProf = $savedState.Profiles | Where-Object { $_.Id -eq $savedId } | Select-Object -First 1
                 if ($savedProf) {
@@ -1595,25 +1638,14 @@ function Invoke-RelayHostRpcObject {
         }
 
         'open_browser_bridge_dir' {
-            $baseRoot = if ($PSScriptRoot) { $PSScriptRoot } else { $script:BaseDirectory }
-            $bridgeDir = Join-Path $baseRoot 'browser-bridge'
-            if (-not (Test-Path -LiteralPath $bridgeDir)) {
-                $settings = Read-ConnectionSettings $script:HostContext
-                if ($settings -and $settings.PSObject.Properties['runtime_root'] -and $settings.runtime_root) {
-                    $altDir = Join-Path ([string]$settings.runtime_root) 'browser-bridge'
-                    if (Test-Path -LiteralPath $altDir) {
-                        $bridgeDir = $altDir
-                    }
-                }
+            $bridgeDir = Join-Path $script:BaseDirectory 'browser-bridge'
+            if (-not [IO.Directory]::Exists($bridgeDir)) { throw '未找到随安装提供的扩展目录。' }
+            $opened = $false
+            if (-not $script:HostContext.Isolated) {
+                Start-Process explorer.exe -ArgumentList ('"' + $bridgeDir + '"') | Out-Null
+                $opened = $true
             }
-            $fullDir = [IO.Path]::GetFullPath($bridgeDir)
-            if ((-not $script:HostContext.Isolated) -and (Test-Path -LiteralPath $fullDir)) {
-                Start-Process explorer.exe -ArgumentList ('"' + $fullDir + '"') | Out-Null
-            }
-            return [pscustomobject]([ordered]@{
-                ok   = $true
-                path = $fullDir
-            })
+            return [pscustomobject]@{ok=$true; opened=$opened; path=$bridgeDir}
         }
 
         'shutdown_all_services' {
