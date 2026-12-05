@@ -41,7 +41,7 @@ COMPONENT_FILES = {
                  'bin/webview2/Microsoft.Web.WebView2.WinForms.dll', 'bin/webview2/WebView2Loader.dll'),
 }
 MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
-MAX_FILE_BYTES = 64 * 1024 * 1024
+MAX_FILE_BYTES = 96 * 1024 * 1024
 MAX_FILES = 20000
 
 
