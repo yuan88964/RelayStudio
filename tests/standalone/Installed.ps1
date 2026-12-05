@@ -17,12 +17,21 @@ foreach($command in @('python.exe','node.exe','go.exe','git.exe')){
 $inputMsi=Get-Item -LiteralPath $Installer
 $folder=$inputMsi.DirectoryName
 $machinePlan=Get-Content -Raw -LiteralPath (Join-Path $folder 'guest-plan.json') | ConvertFrom-Json
+function Get-GuestHash($Path) {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    $stream=[IO.File]::OpenRead($Path)
+    try {return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','').ToLowerInvariant()}
+    finally {$stream.Dispose();$sha.Dispose()}
+}
 function CheckedMsi($file,$pin) {
-    Assert-Standalone ($file.Extension -ieq '.msi' -and $pin -match '^[0-9a-f]{64}$' -and (Get-FileHash -LiteralPath $file.FullName).Hash -eq $pin) 'MSI differs from the build being assessed.'
+    Assert-Standalone ($file.Extension -ieq '.msi' -and $pin -match '^[0-9a-f]{64}$' -and (Get-GuestHash $file.FullName) -eq $pin) 'MSI differs from the build being assessed.'
 }
 CheckedMsi $inputMsi $machinePlan.candidate_sha256
 $phase=Read-Host 'On a new guest snapshot enter Fresh or Upgrade'
 Assert-Standalone ($phase -cin @('Fresh','Upgrade')) 'Choose a valid test phase.'
+$platformCase=if($phase -ceq 'Fresh') { Read-Host 'On this clean snapshot test only chatgpt, gemini or claude' } else {'all'}
+Assert-Standalone ($platformCase -cin @('chatgpt','gemini','claude','all')) 'Choose a valid platform case.'
+$testedPlatforms=if($platformCase -ceq 'all') {@('chatgpt','gemini','claude')} else {@($platformCase)}
 $root=Join-Path $env:LOCALAPPDATA 'Programs\RelayStudio'
 Assert-Standalone ($root -match '[\u3400-\u9fff]' -and $root.Contains(' ')) 'Prepare a clean guest standard account with a CJK character and space in its actual profile directory.'
 $data=Join-Path $env:LOCALAPPDATA 'RelayStudio'
@@ -66,6 +75,39 @@ function Verify-Workspace {
     $cfg=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $data 'settings.json') | ConvertFrom-Json
     Assert-Standalone ($cfg.workspace_directory -ieq $project) 'Saved workspace did not survive.'
 }
+# This reader observes only guest state written by the real UI; it never imports
+# the application or calls its configuration APIs, and never decrypts secrets.
+function Read-CaseState {
+    $state=[ordered]@{}
+    foreach($platform in $testedPlatforms){
+        $name="guest-$platform-$run"
+        if($platform -ceq 'chatgpt'){
+            $store=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $data 'credential-profiles.json') | ConvertFrom-Json
+            $items=@($store.profiles | Where-Object {$_.platform -ceq 'chatgpt' -and $_.name -ceq $name})
+            Assert-Standalone ($items.Count -eq 1) 'The UI did not persist the named ChatGPT test profile.'
+            $item=$items[0]
+            Assert-Standalone ($item.tunnel_id -ceq 'tunnel_0123456789abcdef0123456789abcdef') 'Saved ChatGPT tunnel differs from the dummy value.'
+            Assert-Standalone ($store.active_profile_by_platform.chatgpt -ceq $item.id) 'ChatGPT active profile was not saved.'
+            Assert-Standalone ($item.key_file -cmatch '^[a-zA-Z0-9_.-]+[.]dpapi$') 'Unexpected guest credential file path.'
+            $keyPath=Join-Path $data $item.key_file
+            Assert-Standalone ((Get-Item -LiteralPath $keyPath).Length -gt 0) 'Encrypted dummy key is missing.'
+            $state[$platform]=@($item.id,$item.name,$item.kind,$item.tunnel_id,$item.base_url,(Get-GuestHash $keyPath))
+        } else {
+            $store=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $data 'public-tunnels.json') | ConvertFrom-Json
+            $items=@($store.items | Where-Object {$_.name -ceq $name -and -not $_.is_builtin})
+            Assert-Standalone ($items.Count -eq 1) 'The UI did not persist the named public-tunnel test configuration.'
+            $item=$items[0]
+            Assert-Standalone ($item.base_url -ceq "https://$platform-fixture.invalid") 'Saved public URL differs from the dummy value.'
+            Assert-Standalone ($store.selected_by_platform.$platform -ceq $item.id) 'Selected public-tunnel configuration was not saved.'
+            Assert-Standalone (-not $item.desired_running) 'A dummy public tunnel must remain stopped.'
+            $state[$platform]=@($item.id,$item.name,$item.base_url,$store.selected_by_platform.$platform)
+        }
+    }
+    if($platformCase -cin @('gemini','claude')){
+        Assert-Standalone (@(Get-ChildItem -LiteralPath $data -Filter 'openai-key*.dpapi').Count -eq 0) 'This isolated platform case must not require ChatGPT credentials.'
+    }
+    return (ConvertTo-Json -InputObject $state -Depth 6 -Compress)
+}
 if($phase -ceq 'Upgrade'){
     $old=Get-Item -LiteralPath (Join-Path $folder 'previous-test.msi')
     CheckedMsi $old $machinePlan.previous_sha256
@@ -75,22 +117,34 @@ if($phase -ceq 'Upgrade'){
 Open-GuestApp
 Write-Host "Select this project: $project"
 Write-Host "Capture the first-start screenshot: $(Join-Path $evidence 'first-start.png')"
-Confirm-Gui 'Save Gemini only, without configuring ChatGPT or Claude. Confirm it reports saved, not platform verified.'
+foreach($platform in $testedPlatforms){
+    Write-Host "Create and select only the following named configuration in the actual UI: guest-$platform-$run"
+    if($platform -ceq 'chatgpt'){
+        Write-Host 'Use tunnel_0123456789abcdef0123456789abcdef and dummy key sk-offline-fixture-not-real. Save only; do not connect.'
+    } else {
+        Write-Host "Create a custom public-tunnel configuration with URL https://$platform-fixture.invalid and select it for $platform. Do not connect, detect or test. Only configure the platforms named by this test case."
+    }
+    Confirm-Gui 'Observe the named configuration saved, not platform verified. Do not expose a key in the screenshot.'
+}
 Verify-Workspace
-Close-GuestApp
-Open-GuestApp
-Verify-Workspace
-Confirm-Gui 'After reopening, verify only the saved Gemini selection is present. No ChatGPT credentials, Claude selection or external skills are required.'
+$savedCaseState=Read-CaseState
 $extensionPath=Join-Path $root 'browser-bridge'
 Assert-Standalone (Test-Path -LiteralPath (Join-Path $extensionPath 'manifest.json')) 'Extension payload is missing.'
 Confirm-Gui 'Load the extension from the displayed folder in a new browser profile using developer mode. Do not sign into a real platform.'
-Confirm-Gui 'Save dummy ChatGPT configuration and a separate Claude selection. Verify no automatic platform-verified indicator. Do not include secret values in screenshots.'
 Close-GuestApp
-if($phase -ceq 'Upgrade'){ Install-GuestMsi $inputMsi 'upgrade' }
 Open-GuestApp
 Verify-Workspace
-Confirm-Gui 'Confirm all saved selections and the same extension directory after reopening. Capture a redacted restored-settings screenshot.'
+Assert-Standalone ((Read-CaseState) -ceq $savedCaseState) 'Saved configuration changed after fully closing and reopening.'
+Confirm-Gui 'In the reopened UI, observe the same selected configuration, workspace and unverified state; no platform is falsely marked verified. For a Fresh case, the other platforms remain unconfigured. Capture restored-settings.png.'
 Close-GuestApp
+if($phase -ceq 'Upgrade'){
+    Install-GuestMsi $inputMsi 'upgrade'
+    Open-GuestApp
+    Verify-Workspace
+    Assert-Standalone ((Read-CaseState) -ceq $savedCaseState) 'Saved configurations changed during upgrade.'
+    Confirm-Gui 'Observe all saved selections and the same extension directory after upgrade. Update restored-settings.png to show the upgraded application.'
+    Close-GuestApp
+}
 foreach($shot in @('first-start.png','restored-settings.png')){
     $path=Join-Path $evidence $shot
     Write-Host "Save your redacted screenshot as: $path"
@@ -102,5 +156,5 @@ foreach($shot in @('first-start.png','restored-settings.png')){
 $result=Start-Process msiexec.exe -ArgumentList ('/x "'+$inputMsi.FullName+'" /l*v "'+(Join-Path $evidence 'uninstall.log')+'"') -Wait -PassThru
 Assert-Standalone ($result.ExitCode -eq 0 -and -not (Test-Path (Join-Path $root 'RelayStudio.exe'))) 'Uninstall did not remove application.'
 Assert-Standalone ([IO.File]::ReadAllText($sentinel) -ceq $run) 'Uninstall removed or modified the project.'
-[ordered]@{stage='interactive-clean-windows';phase=$phase;windows=$os.Caption;build=$os.BuildNumber;candidate_sha256=$machinePlan.candidate_sha256;candidate_file=$inputMsi.Name;platform_e2e='not-run';screenshots=@('first-start.png','restored-settings.png');observed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $evidence 'receipt.json')
+[ordered]@{stage='interactive-clean-windows';phase=$phase;platform_case=$platformCase;configuration_readback='guest-files-and-observed-ui';restart_observed=$true;windows=$os.Caption;build=$os.BuildNumber;candidate_sha256=$machinePlan.candidate_sha256;candidate_file=$inputMsi.Name;platform_e2e='not-run';screenshots=@('first-start.png','restored-settings.png');observed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $evidence 'receipt.json')
 Write-Host "Guest evidence: $evidence"
