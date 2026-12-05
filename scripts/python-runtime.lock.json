@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "version": "3.13.17",
+  "platform": "win-x64",
+  "releaseDate": "2026-10-21",
+  "releasePage": "https://www.python.org/downloads/release/python-31317/",
+  "source": "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip",
+  "sha256": "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
+  "sha256Source": "https://www.python.org/downloads/release/python-31317/",
+  "license": "LICENSE.txt",
+  "isolation": "Preserve the official python313._pth unchanged; no site, pip, PATH, or registry changes.",
+  "requiredFiles": ["python.exe", "pythonw.exe", "python3.dll", "python313.dll", "python313.zip", "python313._pth", "_ssl.pyd", "_sqlite3.pyd", "sqlite3.dll", "libssl-3.dll", "libcrypto-3.dll", "vcruntime140.dll", "LICENSE.txt"]
+}
