@@ -1,0 +1,887 @@
+{
+  "schemaVersion": 1,
+  "verifiedAt": "2026-12-05",
+  "platform": "windows-amd64",
+  "dependencies": [
+    {
+      "name": "cloudflared",
+      "version": "2025.8.1",
+      "url": "https://github.com/cloudflare/cloudflared/releases/download/2025.8.1/cloudflared-windows-amd64.exe",
+      "assetApi": "https://api.github.com/repos/cloudflare/cloudflared/releases/assets/284836104",
+      "sourceCommit": "f9c2bd51ae2439b099b88c5c52229758f8e03f7c",
+      "fileName": "cloudflared-2025.8.1.official.exe",
+      "size": 68513948,
+      "sha256": "b5d598b00cc3a28cabc5812d9f762819334614bae452db4e7f23eefe7b081556",
+      "archiveEntry": null,
+      "installPath": "bin/cloudflared.exe",
+      "binarySha256": "b5d598b00cc3a28cabc5812d9f762819334614bae452db4e7f23eefe7b081556",
+      "license": "Apache-2.0",
+      "noticeDirectory": "third-party/cloudflared"
+    },
+    {
+      "name": "tunnel-client",
+      "version": "v0.0.14",
+      "url": "https://github.com/openai/tunnel-client/releases/download/v0.0.14/tunnel-client-v0.0.14-windows-amd64.zip",
+      "assetApi": "https://api.github.com/repos/openai/tunnel-client/releases/assets/540136646",
+      "sourceCommit": "0f870e50a973fa820d4c409000059e181e8d242b",
+      "fileName": "tunnel-client-v0.0.14-windows-amd64.zip",
+      "size": 27824988,
+      "sha256": "784ab8da7b5a88f0109f1fd8aaf0a1c86067430b896dddf307ef7e3cc49fa1a5",
+      "archiveEntry": "tunnel-client.exe",
+      "installPath": "bin/tunnel-client.exe",
+      "binarySha256": "fcc85a69ec0ad82518e4f8964f60c45e31787957782a0fc9c1b0c44e82d61b9b",
+      "license": "Apache-2.0",
+      "noticeDirectory": "third-party/tunnel-client"
+    }
+  ],
+  "noticeFiles": [
+    {
+      "path": "third-party/cloudflared/Go-LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/LICENSE",
+      "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+    },
+    {
+      "path": "third-party/cloudflared/license-inventory.json",
+      "sha256": "a0d6187a6ff473a41d0aebf0f13bae3a1ae808bbbc8649ffc5c200dfc42edf26"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/apparentlymart/go-cidr/LICENSE",
+      "sha256": "dafe489a510aa85d75a833b263f8ef15be8a4b6da659eaa0d8cc17830181d030"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/beorn7/perks/LICENSE",
+      "sha256": "0db7c9ebb3717e526f34f87dd1ee8bc77d36846e29cb0cec9246f7138fbe962b"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/BurntSushi/toml/COPYING",
+      "sha256": "d21cb1c60785d6d3a84a7059323ccafc45c645b1bbda281c76a62d66ad2d7dc3"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/cespare/xxhash/v2/LICENSE.txt",
+      "sha256": "f566a9f97bacdaf00d9f21dd991e81dc11201c4e016c86b470799429a1c9a79c"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/coredns/caddy/LICENSE.txt",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/coredns/coredns/LICENSE",
+      "sha256": "f0530760b1e2ffcf23df322db638ee06d06fc07fead0ed3ddd710f2e224698a9"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/coreos/go-oidc/v3/LICENSE",
+      "sha256": "cb5e8e7e5f4a3988e1063c142c60dc2df75605f4c46515e776e3aca6df976e14"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/coreos/go-oidc/v3/NOTICE",
+      "sha256": "dccd26c6fd9c296daf44d0bc56bb4efc566edd4880381b3331c9a63e6e471338"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/coreos/go-systemd/v22/LICENSE",
+      "sha256": "73ba74dfaa520b49a401b5d21459a8523a146f3b7518a833eea5efa85130bf68"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/coreos/go-systemd/v22/NOTICE",
+      "sha256": "572b159624f1898b40e9f09c9e4cfb65a595044960982aa95126bc28f7d1e6c0"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/cpuguy83/go-md2man/v2/LICENSE.md",
+      "sha256": "a55959c4e3e8917bfa857359bb641115336276a6cc97408fd8197e079fb18470"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/davecgh/go-spew/LICENSE",
+      "sha256": "1b93a317849ee09d3d7e4f1d20c2b78ddb230b4becb12d7c224c927b9d470251"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/flynn/go-shlex/COPYING",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/fortytw2/leaktest/LICENSE",
+      "sha256": "dd26a7abddd02e2d0aba97805b31f248ef7835d9e10da289b22e3b8ab78b324d"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/fsnotify/fsnotify/LICENSE",
+      "sha256": "daf1770cc70fdaca5fdd6ee52f9a8a68a9ba2041380714e1fb5ab3e349feb566"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/getsentry/sentry-go/LICENSE",
+      "sha256": "61957e15073bedd861db21501be89e3a1cb3c9f4f860115bdf230eae898d1a3c"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/go-chi/chi/v5/LICENSE",
+      "sha256": "a2d51b7515acfaff2f7a88688650f2fc4fd99561383e72bba2305e3db59a1647"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/go-chi/cors/LICENSE",
+      "sha256": "df53da8b4f70a2d6e360b9c86ba7b9cc284654c126686656cbe9029809fca25f"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/go-jose/go-jose/v4/json/LICENSE",
+      "sha256": "dd26a7abddd02e2d0aba97805b31f248ef7835d9e10da289b22e3b8ab78b324d"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/go-jose/go-jose/v4/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/go-logr/logr/LICENSE",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/go-logr/stdr/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/go-task/slim-sprig/v3/LICENSE.txt",
+      "sha256": "dbad9a1f3fee465db42b92cb8a41ddaae028248fdcc54f46f1e72f7707d21dc2"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/gobwas/httphead/LICENSE",
+      "sha256": "7d168561ad5212bf5b3023d55cba37c9594eb011ba74445d99f82055be662589"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/gobwas/pool/LICENSE",
+      "sha256": "bcc745631c0144db2c601650c55d108172c80d601cf2346c71594a0bc32f6f1c"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/gobwas/ws/LICENSE",
+      "sha256": "db823214b3ef18274418accda3812faac38a1545b8bd589aeb613a849b949c7a"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/golang/protobuf/LICENSE",
+      "sha256": "8778a9fc1eaffb03ab873caae251df2d224f6b5502be8777d3cd573a4dd43903"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/google/gopacket/LICENSE",
+      "sha256": "8025b28cd71e0a486b173d4a29a05478c003d197a907f99b61a05e181e90b92d"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/google/pprof/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/google/uuid/LICENSE",
+      "sha256": "0a8d61ed3cbfd5312326e8126c31ce9c627a283adc99131b56896d29ada04b2d"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/gorilla/websocket/LICENSE",
+      "sha256": "2be1b548b0387ca8948e1bb9434e709126904d15f622cc2d0d8e7f186e4d122d"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/grpc-ecosystem/grpc-gateway/v2/LICENSE",
+      "sha256": "a15b1d1b168954c92ff7fb1620382418f7c72f4f4d251ee791d1098ad68ab0c4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/grpc-ecosystem/grpc-opentracing/LICENSE",
+      "sha256": "1e912adda94d6f352be0b67b20ebb2e85d8e29ab6b65d00a655674e9bd67ad5c"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/json-iterator/go/LICENSE",
+      "sha256": "3247931083f058b00760a3c32a9ca0962c05e4d562ad2ffcc1753451fa8d4486"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/klauspost/compress/LICENSE",
+      "sha256": "0d9e582ee4bff57bf1189c9e514e6da7ce277f9cd3bc2d488b22fbb39a6d87cf"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/mattn/go-colorable/LICENSE",
+      "sha256": "88a2379b3ca34bf5c57127aff9dcb802bbb60ece0805cdbda65b3bd115f971d9"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/mattn/go-isatty/LICENSE",
+      "sha256": "08eab1118c80885fa1fa6a6dd7303f65a379fcb3733e063d20d1bbc2c76e6fa1"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/matttproud/golang_protobuf_extensions/LICENSE",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/matttproud/golang_protobuf_extensions/NOTICE",
+      "sha256": "516f622089068dde472773dddbf518d2de200f5877dcac1b9d034941f9331da0"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/miekg/dns/LICENSE",
+      "sha256": "f200ff9bad73385db2ed81e23ee2c1fe069eb5776e17fae4ee85ad0a9e1361a5"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/mitchellh/go-homedir/LICENSE",
+      "sha256": "22adc4abdece712a737573672f082fd61ac2b21df878efb87ffcff4354a07f26"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/modern-go/concurrent/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/modern-go/reflect2/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/munnerz/goautoneg/LICENSE",
+      "sha256": "aa1376b9bc5dea6f30cdefde40c176a254f247d2814d0a9929395138631b2ae0"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/onsi/ginkgo/v2/LICENSE",
+      "sha256": "3da40f6328f42cbc970672f8129e0ecb6e2cc4f5117a072593ba247276354454"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/opentracing/opentracing-go/LICENSE",
+      "sha256": "a34a9a108d9fc8b415ff4d2185c4dd1f9d260539fcf2c78e06732506fd89d54c"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/pkg/errors/LICENSE",
+      "sha256": "8d427fd87bc9579ea368fde3d49f9ca22eac857f91a9dec7e3004bdfab7dee86"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/pmezard/go-difflib/LICENSE",
+      "sha256": "2eb550be6801c1ea434feba53bf6d12e7c71c90253e0a9de4a4f46cf88b56477"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/prometheus/client_golang/internal/github.com/golang/gddo/LICENSE",
+      "sha256": "dfffb9ec737eaba985243e95a549bd8c3a4d462032cfe603e2a6704c346427b6"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/prometheus/client_golang/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/prometheus/client_golang/NOTICE",
+      "sha256": "8548bfb2bc1913396df38c548a6ec60b8dbcac3b0800485a40569c8bdd184471"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/prometheus/client_model/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/prometheus/client_model/NOTICE",
+      "sha256": "6c79faa15168885fb88a316ae0df18f486deafddefdc16826cdc56dfbd421e24"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/prometheus/common/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/prometheus/common/NOTICE",
+      "sha256": "600244c8052c8c1d307043fafacbc83b429c171dd8e08f5a537c0a54014585ee"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/prometheus/procfs/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/prometheus/procfs/NOTICE",
+      "sha256": "497fcdb9fae55924c12f55f05cbe83a096662e5c591d79b74e4a8f23bab5ffee"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/quic-go/quic-go/LICENSE",
+      "sha256": "77d0b7b53e8abb84cf4dd3f9945a7fdf27044240d2e8023966a721a9a46fe96e"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/rs/zerolog/LICENSE",
+      "sha256": "1b8f6b05dd66f6eec835515706886cb01bf00358cb9312301ed6ad23d6b2d008"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/russross/blackfriday/v2/LICENSE.txt",
+      "sha256": "75e1ca97a84a9da6051dee0114333388216f2c4a5a028296b882ff3d57274735"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/stretchr/testify/LICENSE",
+      "sha256": "f8e536c1c7b695810427095dc85f5f80d44ff7c10535e8a9486cf393e2599189"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/github.com/urfave/cli/v2/LICENSE",
+      "sha256": "da277af11b85227490377fbcac6afccc68be560c4fff36ac05ca62de55345fd7"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.opentelemetry.io/auto/sdk/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.opentelemetry.io/contrib/propagators/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.opentelemetry.io/otel/exporters/otlp/otlptrace/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.opentelemetry.io/otel/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.opentelemetry.io/otel/metric/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.opentelemetry.io/otel/sdk/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.opentelemetry.io/otel/trace/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.opentelemetry.io/proto/otlp/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.uber.org/automaxprocs/LICENSE",
+      "sha256": "5d7e88625cbc52ce4a5da7902d7afb09255635b5a60de640e202b1af943b9a19"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/go.uber.org/mock/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/golang.org/x/crypto/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/golang.org/x/mod/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/golang.org/x/net/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/golang.org/x/oauth2/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/golang.org/x/sync/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/golang.org/x/sys/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/golang.org/x/term/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/golang.org/x/text/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/golang.org/x/tools/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/google.golang.org/genproto/googleapis/api/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/google.golang.org/genproto/googleapis/rpc/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/google.golang.org/grpc/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/google.golang.org/grpc/NOTICE.txt",
+      "sha256": "693ff28ec216d5112ac1bbfe64ef539005867d1c7bd427b57d579683293b947f"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/google.golang.org/protobuf/LICENSE",
+      "sha256": "4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/gopkg.in/natefinch/lumberjack.v2/LICENSE",
+      "sha256": "9622cbfd055d92991dcf523a256840424cc6356eab93beb4a93a973dec046492"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/gopkg.in/yaml.v2/LICENSE",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/gopkg.in/yaml.v2/LICENSE.libyaml",
+      "sha256": "a94710b55e03b5285f77d048c5ba61bb9d6ee04a06c0eb90e68821e11b0c707a"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/gopkg.in/yaml.v2/NOTICE",
+      "sha256": "f6c2dd3a67b576eafb89b80200b8b1627230bf3821a0c14cb99a22ac19107d00"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/gopkg.in/yaml.v3/LICENSE",
+      "sha256": "d18f6323b71b0b768bb5e9616e36da390fbd39369a81807cca352de4e4e6aa0b"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/gopkg.in/yaml.v3/NOTICE",
+      "sha256": "f6c2dd3a67b576eafb89b80200b8b1627230bf3821a0c14cb99a22ac19107d00"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/nhooyr.io/websocket/LICENSE.txt",
+      "sha256": "6a109ec722fcd966fd52b3cb9311745433b042dfe6f2823b9c1c7f15389cb78a"
+    },
+    {
+      "path": "third-party/cloudflared/vendor/zombiezen.com/go/capnproto2/LICENSE",
+      "sha256": "f5f5124c151039ac196596a42b07c880b93bdeeb2dd1d523036b32d0c15cfd8c"
+    },
+    {
+      "path": "third-party/tunnel-client/Go-LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/LICENSE",
+      "sha256": "f4c1d7ba32ef5bcf5cf03e2eefec5825ebafedf50fa330a36700a49c605c1ef4"
+    },
+    {
+      "path": "third-party/tunnel-client/license-inventory.json",
+      "sha256": "d61566fc1eb58facff9c969be32b7b89cab98a08b415900bccde7bd61c3bbd2a"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/!burnt!sushi/toml@v1.2.0/COPYING",
+      "sha256": "d21cb1c60785d6d3a84a7059323ccafc45c645b1bbda281c76a62d66ad2d7dc3"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/bahlo/generic-list-go@v0.2.0/LICENSE",
+      "sha256": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/beorn7/perks@v1.0.1/LICENSE",
+      "sha256": "0db7c9ebb3717e526f34f87dd1ee8bc77d36846e29cb0cec9246f7138fbe962b"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/buger/jsonparser@v1.1.2/LICENSE",
+      "sha256": "632b59709152e1b5bfd3e2794848bcd2f4c70e3e175646726dbf53439ea1dbe1"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/cespare/xxhash/v2@v2.3.0/LICENSE.txt",
+      "sha256": "f566a9f97bacdaf00d9f21dd991e81dc11201c4e016c86b470799429a1c9a79c"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/chungthuang/quic-go@v0.45.1-0.20260529212404-a9fddf436fc4/LICENSE",
+      "sha256": "77d0b7b53e8abb84cf4dd3f9945a7fdf27044240d2e8023966a721a9a46fe96e"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/cloudflare/backoff@v0.0.0-20240920015135-e46b80a3a7d0/LICENSE",
+      "sha256": "875d1bd2549af3bfa95e4bf08e69bb1421bb2ed6412a0082968548476d34f0c8"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/cloudflare/cloudflared@v0.0.0-20260814112252-733bfb939963/LICENSE",
+      "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/coreos/go-oidc/v3@v3.17.0/LICENSE",
+      "sha256": "cb5e8e7e5f4a3988e1063c142c60dc2df75605f4c46515e776e3aca6df976e14"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/coreos/go-systemd/v22@v22.5.0/LICENSE",
+      "sha256": "73ba74dfaa520b49a401b5d21459a8523a146f3b7518a833eea5efa85130bf68"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/cpuguy83/go-md2man/v2@v2.0.0/LICENSE.md",
+      "sha256": "a55959c4e3e8917bfa857359bb641115336276a6cc97408fd8197e079fb18470"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/facebookgo/grace@v0.0.0-20180706040059-75cf19382434/license",
+      "sha256": "f657f99d3fb9647db92628e96007aabb46e5f04f33e49999075aab8e250ca7ce"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/felixge/httpsnoop@v1.0.4/LICENSE.txt",
+      "sha256": "8108e14b5cb2b6bcd51583d3849ef0c2b5c4de61758256c20308bc70d1775dbb"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/fsnotify/fsnotify@v1.4.9/LICENSE",
+      "sha256": "daf1770cc70fdaca5fdd6ee52f9a8a68a9ba2041380714e1fb5ab3e349feb566"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/getsentry/sentry-go@v0.43.0/LICENSE",
+      "sha256": "2827c6e8f8f8bab4a1bf311afb5b0947cedcb1a1ec79e0be9f0b4140da7528c4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/go-chi/chi/v5@v5.3.1/LICENSE",
+      "sha256": "a2d51b7515acfaff2f7a88688650f2fc4fd99561383e72bba2305e3db59a1647"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/go-chi/cors@v1.2.1/LICENSE",
+      "sha256": "df53da8b4f70a2d6e360b9c86ba7b9cc284654c126686656cbe9029809fca25f"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/go-jose/go-jose/v4@v4.1.4/json/LICENSE",
+      "sha256": "dd26a7abddd02e2d0aba97805b31f248ef7835d9e10da289b22e3b8ab78b324d"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/go-jose/go-jose/v4@v4.1.4/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/go-logr/logr@v1.4.3/LICENSE",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/go-logr/stdr@v1.2.2/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/go-ole/go-ole@v1.2.6/LICENSE",
+      "sha256": "d883dbca28769ff23dd4368a8edb7ad9f9f23a8f86adde2875c6e41a828aac62"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/gobwas/httphead@v0.1.0/LICENSE",
+      "sha256": "7d168561ad5212bf5b3023d55cba37c9594eb011ba74445d99f82055be662589"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/gobwas/pool@v0.2.1/LICENSE",
+      "sha256": "bcc745631c0144db2c601650c55d108172c80d601cf2346c71594a0bc32f6f1c"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/gobwas/ws@v1.2.1/LICENSE",
+      "sha256": "db823214b3ef18274418accda3812faac38a1545b8bd589aeb613a849b949c7a"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/google/gopacket@v1.1.19/LICENSE",
+      "sha256": "8025b28cd71e0a486b173d4a29a05478c003d197a907f99b61a05e181e90b92d"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/google/jsonschema-go@v0.4.3/LICENSE",
+      "sha256": "2d56c53449691d85d9aea245eb8dac12713e9075d70d5557b82ae1e94805b357"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/google/uuid@v1.6.0/LICENSE",
+      "sha256": "0a8d61ed3cbfd5312326e8126c31ce9c627a283adc99131b56896d29ada04b2d"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/gorilla/websocket@v1.5.0/LICENSE",
+      "sha256": "2be1b548b0387ca8948e1bb9434e709126904d15f622cc2d0d8e7f186e4d122d"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/grafana/regexp@v0.0.0-20240518133315-a468a5bfb3bc/LICENSE",
+      "sha256": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/grpc-ecosystem/grpc-gateway/v2@v2.28.0/LICENSE",
+      "sha256": "a15b1d1b168954c92ff7fb1620382418f7c72f4f4d251ee791d1098ad68ab0c4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/inconshreveable/mousetrap@v1.1.0/LICENSE",
+      "sha256": "4819582701f150b28a563a6cd8ed0bf5a754e3c67b90ad38d78ba4131bf77795"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/invopop/jsonschema@v0.13.0/COPYING",
+      "sha256": "ed76298aa9c218e9010aa186c1107ceb6c7618db50ae0222b9a1b4196101a411"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/ipostelnik/cli/v2@v2.3.1-0.20210324024421-b6ea8234fe3d/LICENSE",
+      "sha256": "da277af11b85227490377fbcac6afccc68be560c4fff36ac05ca62de55345fd7"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/jpillora/backoff@v1.0.0/LICENSE",
+      "sha256": "bcf0006f5320232ee703a1fff7052f8f36ad17736bafb82da60d67e8b45768ff"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/json-iterator/go@v1.1.12/LICENSE",
+      "sha256": "3247931083f058b00760a3c32a9ca0962c05e4d562ad2ffcc1753451fa8d4486"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/klauspost/compress@v1.18.0/LICENSE",
+      "sha256": "0d9e582ee4bff57bf1189c9e514e6da7ce277f9cd3bc2d488b22fbb39a6d87cf"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/mailru/easyjson@v0.7.7/LICENSE",
+      "sha256": "87baa92c3100cf37441761262d622db99492ee386a063460d4676143db49af57"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/mattn/go-colorable@v0.1.13/LICENSE",
+      "sha256": "88a2379b3ca34bf5c57127aff9dcb802bbb60ece0805cdbda65b3bd115f971d9"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/mattn/go-isatty@v0.0.20/LICENSE",
+      "sha256": "08eab1118c80885fa1fa6a6dd7303f65a379fcb3733e063d20d1bbc2c76e6fa1"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/mitchellh/go-homedir@v1.1.0/LICENSE",
+      "sha256": "22adc4abdece712a737573672f082fd61ac2b21df878efb87ffcff4354a07f26"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/modelcontextprotocol/go-sdk@v1.7.0/LICENSE",
+      "sha256": "af679003d933f045393a6a029f43da113f9ae364eac651d9ae268392985580f5"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/modern-go/concurrent@v0.0.0-20180306012644-bacd9c7ef1dd/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/modern-go/reflect2@v1.0.2/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/munnerz/goautoneg@v0.0.0-20191010083416-a7dc8b61c822/LICENSE",
+      "sha256": "aa1376b9bc5dea6f30cdefde40c176a254f247d2814d0a9929395138631b2ae0"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/panjf2000/ants/v2@v2.11.3/LICENSE",
+      "sha256": "fcffa16d146c16e2be3c4f4373cb0998b043842d8a6822d201eb8b13a9339778"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/pkg/errors@v0.9.1/LICENSE",
+      "sha256": "8d427fd87bc9579ea368fde3d49f9ca22eac857f91a9dec7e3004bdfab7dee86"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/prometheus/client_golang@v1.22.0/internal/github.com/golang/gddo/LICENSE",
+      "sha256": "dfffb9ec737eaba985243e95a549bd8c3a4d462032cfe603e2a6704c346427b6"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/prometheus/client_golang@v1.22.0/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/prometheus/client_golang@v1.23.2/internal/github.com/golang/gddo/LICENSE",
+      "sha256": "dfffb9ec737eaba985243e95a549bd8c3a4d462032cfe603e2a6704c346427b6"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/prometheus/client_golang@v1.23.2/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/prometheus/client_model@v0.6.2/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/prometheus/common@v0.64.0/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/prometheus/common@v0.66.1/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/prometheus/otlptranslator@v0.0.2/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/rs/zerolog@v1.20.0/LICENSE",
+      "sha256": "1b8f6b05dd66f6eec835515706886cb01bf00358cb9312301ed6ad23d6b2d008"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/russross/blackfriday/v2@v2.1.0/LICENSE.txt",
+      "sha256": "75e1ca97a84a9da6051dee0114333388216f2c4a5a028296b882ff3d57274735"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/segmentio/asm@v1.1.3/LICENSE",
+      "sha256": "e2a78de21d6d8ded2dff0f3189cd32e011630d785da127ebfbc8949012c0947b"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/segmentio/encoding@v0.5.4/LICENSE",
+      "sha256": "d6d71a1f7dc6539e371120cc7af6e3257e55ca79634d473211f217b8965b0f16"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/shirou/gopsutil/v4@v4.26.3/LICENSE",
+      "sha256": "ad1e64b82c04fb2ee6bfe521bff01266971ffaa70500024d4ac767c6033aafb9"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/spf13/cobra@v1.9.1/LICENSE.txt",
+      "sha256": "5e3400b93bbb099e83e52bab885e7441750673c21f97988ca3f1240639b63283"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/spf13/pflag@v1.0.6/LICENSE",
+      "sha256": "b8514c577c1c4b46cee454d5a882b15fa411e72c5bd7f801f241591789fce61a"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/wk8/go-ordered-map/v2@v2.1.8/LICENSE",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/yosida95/uritemplate/v3@v3.0.2/LICENSE",
+      "sha256": "0761aadfb1921103752869ee942d4a71bdd54494697684d4b13dc17ad9781191"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/github.com/yusufpapurcu/wmi@v1.2.4/LICENSE",
+      "sha256": "66e24ffb77bdafac86bd5c47ea1c3d44e2d7546ca9caa219ee66a110584864e7"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/auto/sdk@v1.2.1/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp@v0.63.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/contrib/propagators@v0.22.0/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.43.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel/exporters/prometheus@v0.60.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel/metric@v1.41.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel/metric@v1.44.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel/sdk/metric@v1.41.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel/sdk@v1.41.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel/sdk@v1.44.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel/trace@v1.41.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel/trace@v1.44.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel@v1.41.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/otel@v1.44.0/LICENSE",
+      "sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.opentelemetry.io/proto/otlp@v1.10.0/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.uber.org/automaxprocs@v1.6.0/LICENSE",
+      "sha256": "5d7e88625cbc52ce4a5da7902d7afb09255635b5a60de640e202b1af943b9a19"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.uber.org/dig@v1.19.0/LICENSE",
+      "sha256": "5cce09a0a02e15f476aa4385bf23d13ec8447de58a7057523a82dcc80f0aff04"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.uber.org/fx@v1.23.0/LICENSE",
+      "sha256": "bbe3f17ba5d70ac3277fb0551878c408f7f37cd8749056a3cf74b07c3b3eea09"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.uber.org/multierr@v1.11.0/LICENSE.txt",
+      "sha256": "dcdabe03bef2382a130640d1c3a4cd5ec42aba1035095c38272fde694eb72405"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.uber.org/zap@v1.27.0/LICENSE",
+      "sha256": "7de716e70addb64f9305298ef32a9dd68e40d5b3095a5d868ba4461404dbfbcf"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/go.yaml.in/yaml/v2@v2.4.2/LICENSE",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/crypto@v0.53.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/net@v0.43.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/net@v0.56.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/oauth2@v0.35.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/oauth2@v0.36.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/sync@v0.20.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/sync@v0.22.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/sys@v0.41.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/sys@v0.46.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/term@v0.44.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/text@v0.40.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/golang.org/x/time@v0.15.0/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/google.golang.org/genproto/googleapis/api@v0.0.0-20260526163538-3dc84a4a5aaa/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/google.golang.org/genproto/googleapis/rpc@v0.0.0-20260526163538-3dc84a4a5aaa/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/google.golang.org/grpc@v1.83.0/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/google.golang.org/protobuf@v1.36.11/LICENSE",
+      "sha256": "4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/google.golang.org/protobuf@v1.36.8/LICENSE",
+      "sha256": "4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/gopkg.in/natefinch/lumberjack.v2@v2.0.0/LICENSE",
+      "sha256": "9622cbfd055d92991dcf523a256840424cc6356eab93beb4a93a973dec046492"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/gopkg.in/yaml.v2@v2.4.0/LICENSE",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/gopkg.in/yaml.v3@v3.0.1/LICENSE",
+      "sha256": "d18f6323b71b0b768bb5e9616e36da390fbd39369a81807cca352de4e4e6aa0b"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/nhooyr.io/websocket@v1.8.7/LICENSE.txt",
+      "sha256": "6a109ec722fcd966fd52b3cb9311745433b042dfe6f2823b9c1c7f15389cb78a"
+    },
+    {
+      "path": "third-party/tunnel-client/licenses/zombiezen.com/go/capnproto2@v2.18.0+incompatible/LICENSE",
+      "sha256": "f5f5124c151039ac196596a42b07c880b93bdeeb2dd1d523036b32d0c15cfd8c"
+    },
+    {
+      "path": "third-party/tunnel-client/NOTICE",
+      "sha256": "1364c020d86ecf948b78b7c655175032068203d13aece70fb0bfe112d7802dc2"
+    },
+    {
+      "path": "third-party/tunnel-client/tunnel-client-v0.0.14-windows-amd64-licenses.txt",
+      "sha256": "ef3c7083e248bb7ccc1a8d2757afbc6e53a1d22ec686ee461b677c4e43699ae4"
+    },
+    {
+      "path": "third-party/tunnel-client/tunnel-client-v0.0.14-windows-amd64.spdx.json",
+      "sha256": "9b8329305ae13e317fac2bd9284232abd959c1597dad50e7019104b194e76b76"
+    },
+    {
+      "path": "third-party/TUNNEL-NOTICE.md",
+      "sha256": "9b10914a80f392615e24d5b70d3cfbffc09783958d56bc47c54a7730e6d139d0"
+    }
+  ]
+}
