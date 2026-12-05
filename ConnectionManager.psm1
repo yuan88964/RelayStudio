@@ -839,8 +839,8 @@ function Stop-OwnedProcessByTicks {
 }
 
 function Resolve-ShieldRuntimePaths {
-    param($Context, $Settings = $null)
-    $paths = Resolve-RelayStudioPaths -InstallRoot $Context.ReleaseRoot -DataRoot $Context.DataRoot -Settings $Settings
+    param($Context, $Settings = $null, [switch]$RequireWorkspace)
+    $paths = Resolve-RelayStudioPaths -InstallRoot $Context.ReleaseRoot -DataRoot $Context.DataRoot -Settings $Settings -RequireWorkspace:$RequireWorkspace
     return $paths
 }
 
@@ -1046,7 +1046,7 @@ function Start-ReadOnlyShield {
     if ($Context.Isolated) { throw '隔离检查禁止启动真实桥接内核。' }
     $shieldPort = Get-EffectiveShieldPort -Context $Context -Settings $Settings
     $shieldHealthUrl = "http://127.0.0.1:$shieldPort/shieldz"
-    $paths = Resolve-ShieldRuntimePaths -Context $Context -Settings $Settings
+    $paths = Resolve-ShieldRuntimePaths -Context $Context -Settings $Settings -RequireWorkspace
     $regKey = Get-PrivateShieldRegistryKey $Context
 
     if (-not $ForceRestart) {
@@ -1333,7 +1333,7 @@ function Start-OfficialCoreIfNeeded {
     if ($standaloneCore) {
         try {
             $rootDir = Split-Path (Split-Path $standaloneCore -Parent) -Parent
-            $runtimePaths = Resolve-ShieldRuntimePaths -Context $Context -Settings $Settings
+            $runtimePaths = Resolve-ShieldRuntimePaths -Context $Context -Settings $Settings -RequireWorkspace
             $engineHome = $runtimePaths.EngineHome
             $wsDir = $runtimePaths.WorkspaceDir
             $logsDir = Join-Path $Context.DataRoot 'logs'
@@ -3691,7 +3691,7 @@ function Resolve-RelayBrowserProfile {
             if ($cfgProf -match '^Profile\s+\d+$' -or $cfgProf -eq 'Default') { return "Chrome:$cfgProf" }
             return $cfgProf
         }
-        $defSettingsPath = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'data\settings.json' } else { '' }
+        $defSettingsPath = if (-not $Context) { (New-ConnectionContext).SettingsPath } else { '' }
         if ($defSettingsPath -and (Test-Path -LiteralPath $defSettingsPath)) {
             $rawSet = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $defSettingsPath)
             if ($rawSet -and $rawSet.PSObject.Properties['default_browser_profile'] -and $rawSet.default_browser_profile) {
@@ -3739,7 +3739,7 @@ function Get-AvailableBrowserProfiles {
         $Context = $null
     )
     $ctxSettingsPath = if ($Context -and $Context.PSObject.Properties['SettingsPath'] -and $Context.SettingsPath) { [string]$Context.SettingsPath } else { '' }
-    $defSettingsPath = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'data\settings.json' } else { '' }
+    $defSettingsPath = if (-not $Context) { (New-ConnectionContext).SettingsPath } else { '' }
     $chromeLsPath = "$env:LOCALAPPDATA\Google\Chrome\User Data\Local State"
     $edgeLsPath = "$env:LOCALAPPDATA\Microsoft\Edge\User Data\Local State"
     $cacheSig = "$(Get-FileStatToken $ctxSettingsPath)|$(Get-FileStatToken $defSettingsPath)|$(Get-FileStatToken $chromeLsPath)|$(Get-FileStatToken $edgeLsPath)"
@@ -7046,19 +7046,13 @@ function Set-CoreEngineConfig {
     if (-not $Context.Isolated -and $StartupMode -in @('popup','tray','off')) {
         try {
             $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-            $exePath = if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'RelayStudio.exe'))) {
-                Join-Path $PSScriptRoot 'RelayStudio.exe'
-            } elseif (Test-Path -LiteralPath (Join-Path $Context.ReleaseRoot 'RelayStudio.exe')) {
-                Join-Path $Context.ReleaseRoot 'RelayStudio.exe'
-            } else {
-                Join-Path $PSScriptRoot 'RelayStudio.exe'
-            }
+            $startupCommand = Get-RelayStudioStartupCommand -InstallRoot $Context.ReleaseRoot -DataRoot $Context.DataRoot -Mode $StartupMode
             if ($StartupMode -eq 'off') {
                 Remove-ItemProperty -Path $runKey -Name 'RelayStudio' -ErrorAction SilentlyContinue
             } elseif ($StartupMode -eq 'tray') {
-                Set-ItemProperty -Path $runKey -Name 'RelayStudio' -Value ('"' + $exePath + '" --minimized') -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $runKey -Name 'RelayStudio' -Value $startupCommand -ErrorAction SilentlyContinue
             } elseif ($StartupMode -eq 'popup') {
-                Set-ItemProperty -Path $runKey -Name 'RelayStudio' -Value ('"' + $exePath + '"') -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $runKey -Name 'RelayStudio' -Value $startupCommand -ErrorAction SilentlyContinue
             }
         } catch {}
     }

@@ -13,14 +13,18 @@ try {
     Assert-Standalone ($paths.TasksRoot -eq (Join-Path $data 'engine-data/tasks')) 'Tasks must follow the engine home.'
     Assert-Standalone ($paths.WorkspaceDir -eq (Join-Path $data 'workspace')) 'Default workspace must be private.'
     Assert-Standalone (-not (Test-Path -LiteralPath $data)) 'Resolving paths must not create data directories.'
-    $selected = Resolve-RelayStudioPaths -InstallRoot $install -DataRoot $data -Settings ([pscustomobject]@{workspace_roots=@($workspace,$install)})
+    $recognitionOnly = Resolve-RelayStudioPaths -InstallRoot $install -DataRoot $data -Settings ([pscustomobject]@{workspace_roots=@($workspace)})
+    Assert-Standalone ($recognitionOnly.WorkspaceDir -eq (Join-Path $data 'workspace')) 'Recognition roots must never select the active workspace.'
+    $emptySelection = Resolve-RelayStudioPaths -InstallRoot $install -DataRoot $data -RequireWorkspace -Settings ([pscustomobject]@{workspace_directory='';workspace_roots=@((Join-Path $fixture 'not-a-selected-workspace'))})
+    Assert-Standalone ($emptySelection.WorkspaceDir -eq (Join-Path $data 'workspace')) 'Empty selected directory must use the private default, not legacy recognition roots.'
+    $selected = Resolve-RelayStudioPaths -InstallRoot $install -DataRoot $data -RequireWorkspace -Settings ([pscustomobject]@{workspace_directory=$workspace})
     Assert-Standalone ($selected.WorkspaceDir -eq $workspace) 'First selected workspace must be used verbatim.'
     $rejected = $false
-    try { Resolve-RelayStudioPaths -InstallRoot $install -DataRoot $data -Settings ([pscustomobject]@{workspace_roots=@((Join-Path $fixture 'missing'))}) | Out-Null } catch { $rejected = $true }
+    try { Resolve-RelayStudioPaths -InstallRoot $install -DataRoot $data -RequireWorkspace -Settings ([pscustomobject]@{workspace_directory=(Join-Path $fixture 'missing')}) | Out-Null } catch { $rejected = $true }
     Assert-Standalone $rejected 'A missing selected workspace must not silently switch to another directory.'
     foreach ($invalidWorkspace in @('C:folder','\folder','relative-folder')) {
         $rejected = $false
-        try { Resolve-RelayStudioPaths -InstallRoot $install -DataRoot $data -Settings ([pscustomobject]@{workspace_roots=@($invalidWorkspace)}) | Out-Null } catch { $rejected = $true }
+        try { Resolve-RelayStudioPaths -InstallRoot $install -DataRoot $data -RequireWorkspace -Settings ([pscustomobject]@{workspace_directory=$invalidWorkspace}) | Out-Null } catch { $rejected = $true }
         Assert-Standalone $rejected 'Drive-relative and root-relative workspaces must be rejected.'
     }
     $default = Resolve-RelayStudioPaths -InstallRoot $install
@@ -30,11 +34,33 @@ try {
         $ctx = New-ConnectionContext -DataRoot $data -ReleaseRoot $install -Isolated:$isolated
         Assert-Standalone ($ctx.TasksRoot -eq $paths.TasksRoot) 'Context tasks must not depend on isolation mode.'
         Assert-Standalone ($ctx.LegacyKeyPath -eq '' -and $ctx.LegacyProfilePath -eq '') 'No implicit legacy migration is permitted.'
-        $runtime = Resolve-ShieldRuntimePaths -Context $ctx -Settings ([pscustomobject]@{runtime_root=$install;workspace_roots=@($workspace)})
+        $runtime = Resolve-ShieldRuntimePaths -Context $ctx -Settings ([pscustomobject]@{runtime_root=$install;workspace_directory=$workspace})
         Assert-Standalone ($runtime.TasksRoot -eq $paths.TasksRoot) 'Shield must use private tasks.'
         Assert-Standalone ($runtime.WorkspaceDir -eq $workspace) 'Shield must use selected workspace.'
     }
     $ctx = New-ConnectionContext -DataRoot $data -ReleaseRoot $install -Isolated
+    $offline = [pscustomobject]@{schema_version=1;runtime_root=$install;workspace_directory=(Join-Path $fixture 'offline');default_browser_profile='Desktop:ChatGPT'}
+    $offlinePaths = Resolve-ShieldRuntimePaths -Context $ctx -Settings $offline
+    Assert-Standalone ($offlinePaths.TasksRoot -eq $paths.TasksRoot) 'Offline workspace must not affect task path resolution.'
+    [void][IO.Directory]::CreateDirectory($data)
+    [IO.File]::WriteAllText($ctx.SettingsPath, (ConvertTo-Json $offline))
+    $limit = Set-AcpConcurrencyLimit -Context $ctx -Limit 2
+    Assert-Standalone ($limit.Applied -and $limit.Limit -eq 2) 'Offline workspace must not prevent concurrency settings.'
+    $config = Set-CoreEngineConfig -Context $ctx -AcpDefaultProfile 'codex' -StartupMode 'off'
+    Assert-Standalone ($config.StartupMode -eq 'off') 'Offline workspace must not prevent general settings.'
+    Assert-Standalone (@(Get-RelayTasks -Context $ctx -Settings $offline).Count -eq 0) 'Offline workspace must not prevent task reading.'
+    [void][IO.Directory]::CreateDirectory($paths.TasksRoot)
+    $deletable = Join-Path $paths.TasksRoot 'tsk_fixture.json'
+    [IO.File]::WriteAllText($deletable,'{}')
+    $removed = Remove-ArchivedTaskSession -Context $ctx -SessionKey 'tsk_fixture' -Settings $offline
+    Assert-Standalone ($removed.PurgedTaskFile -and -not [IO.File]::Exists($deletable)) 'Offline workspace must not prevent local task removal.'
+    $popup = Get-RelayStudioStartupCommand -InstallRoot $install -DataRoot $data -Mode popup
+    $tray = Get-RelayStudioStartupCommand -InstallRoot $install -DataRoot $data -Mode tray
+    Assert-Standalone ($popup -eq ('"' + (Join-Path $install 'RelayStudio.exe') + '" --data-root "' + $data + '"')) 'Startup command must preserve the explicit data root.'
+    Assert-Standalone ($tray -eq ($popup + ' --minimized')) 'Tray startup must preserve the same data root.'
+    Assert-Standalone ((Get-RelayStudioStartupCommand -InstallRoot $install -DataRoot $data -Mode off) -eq '') 'Disabled startup must produce no command.'
+    $rootCommand = Get-RelayStudioStartupCommand -InstallRoot $install -DataRoot 'C:\' -Mode popup
+    Assert-Standalone ($rootCommand.EndsWith('--data-root "C:\\"')) 'A drive-root override must retain its trailing separator with Windows command-line escaping.'
     $defaults = Get-DefaultConnectionSettings $ctx
     Assert-Standalone ($defaults.runtime_root -eq $install) 'Components must use the actual installation root.'
     Assert-Standalone ($defaults.tunnel_client -eq (Join-Path $install 'bin/tunnel-client.exe')) 'Bundled tunnel path must not depend on developer directories.'
@@ -66,7 +92,7 @@ try {
         [IO.File]::Copy((Join-Path $RepoRoot $component),(Join-Path $install $component))
     }
     [void][IO.Directory]::CreateDirectory($data)
-    [IO.File]::WriteAllText((Join-Path $data 'settings.json'), '{"workspace_roots":["C:\\missing-test-workspace"]}')
+    [IO.File]::WriteAllText((Join-Path $data 'settings.json'), '{"schema_version":1,"workspace_directory":"C:\\missing-test-workspace"}')
     . (Join-Path $install 'HostBridge.ps1')
     $initialized = Initialize-RelayHostBridge -BaseDirectory $install -DataRoot $data -Isolated -SkipBootServices
     Assert-Standalone ($initialized.Ok -and $initialized.DataRoot -eq $data) 'A missing configured workspace must not prevent opening settings.'
