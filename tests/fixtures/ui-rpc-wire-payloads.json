@@ -1,0 +1,78 @@
+[
+  {
+    "name": "TunnelHubPopover:selectChatgptCard",
+    "method": "profile_select",
+    "params": { "profileId": "prof_1793539767166", "platform": "chatgpt", "reconnect": false }
+  },
+  {
+    "name": "TunnelHubPopover:saveInlineProfile",
+    "method": "profile_save",
+    "params": {
+      "profileId": "prof_1793539767166",
+      "name": "主号配置",
+      "platform": "chatgpt",
+      "kind": "tunnel",
+      "tunnelId": "tunnel_0123456789abcdef",
+      "baseUrl": "https://api.openai.com/v1",
+      "apiKey": "sk-test-fixture-0000",
+      "enabled": true,
+      "setActive": true,
+      "connectNow": false
+    }
+  },
+  {
+    "name": "TunnelHubPopover:connectChatgpt.select",
+    "method": "profile_select",
+    "params": { "profileId": "prof_1793539767166", "platform": "chatgpt", "reconnect": false }
+  },
+  {
+    "name": "TunnelHubPopover:connectChatgpt.connect",
+    "method": "openai_tunnel_connect",
+    "params": { "profileId": "prof_1793539767166" }
+  },
+  {
+    "name": "TunnelHubPopover:toggleRevealChatgptSecret",
+    "method": "profile_get_secret",
+    "params": { "profileId": "prof_1793539767166" }
+  },
+  {
+    "name": "TunnelHubPopover:copyChatgptSecret",
+    "method": "profile_get_secret",
+    "params": { "profileId": "prof_1793539767166" }
+  },
+  {
+    "name": "TunnelHubPopover:removeChatgptProfile",
+    "method": "profile_remove",
+    "params": { "profileId": "prof_1793539767166" }
+  },
+  {
+    "name": "GlobalSettingsPopover:setBrowserControl",
+    "method": "save_engine_config",
+    "params": { "browserEnabled": true }
+  },
+  {
+    "name": "GlobalSettingsPopover:setDefaultCarrier",
+    "method": "save_engine_config",
+    "params": { "defaultBrowserProfile": "Chrome:Default" }
+  },
+  {
+    "name": "GlobalSettingsPopover:setAutoArchiveMode",
+    "method": "save_engine_config",
+    "params": { "autoArchiveCompletedMode": "3d" }
+  },
+  {
+    "name": "GlobalSettingsPopover:setAcpDefaultProfile",
+    "method": "save_engine_config",
+    "params": { "acpDefaultProfile": "codex" }
+  },
+  {
+    "name": "GlobalSettingsPopover:setAcpMaxConcurrentPrompts",
+    "method": "save_engine_config",
+    "params": { "acpMaxConcurrentPrompts": 4 }
+  },
+  {
+    "name": "GlobalSettingsPopover:setStartupMode",
+    "method": "save_engine_config",
+    "params": { "startupMode": "tray" }
+  }
+]

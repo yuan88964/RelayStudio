@@ -4,18 +4,31 @@ import type {
   CliAgentOption,
   EffectiveTheme,
   HostInfraBundle,
+  OAuthGrantRecord,
   PublicTunnelItem,
   ThemeMode,
 } from '../types/contracts';
 import {
   extractInfraBundle,
   formatMcpEndpoint,
+  friendlyHostError,
   getEffectivePublicTunnels,
   hostRpc,
 } from '../services/hostBridge';
-import { postStudioAction } from '../services/studioHub';
-import { normalizePlatformId } from '../utils/formatters';
+import {
+  fetchOAuthGrants,
+  postStudioAction,
+  revokeOAuthGrant,
+} from '../services/studioHub';
+import {
+  formatOAuthExpiryText,
+  formatOAuthLifetimeLabel,
+  formatOAuthPermissionLabel,
+  formatOAuthPlatformLabel,
+  normalizePlatformId,
+} from '../utils/formatters';
 import { AnchoredPopover } from './AnchoredPopover';
+import { describePublicTunnel, formatTunnelCheckSource, formatTunnelCheckTime } from '../utils/publicTunnel';
 
 export type GlobalSettingsTab = 'general' | 'tunnels';
 
@@ -107,7 +120,7 @@ function formatUsedByBadge(usedBy: string[] | undefined): string {
       labels.push(s);
     }
   }
-  return labels.length > 0 ? `${labels.join(' · ')} 使用中` : '';
+  return labels.length > 0 ? `${labels.join(' · ')} 已选用` : '';
 }
 
 export function GlobalSettingsPopover({
@@ -143,6 +156,9 @@ export function GlobalSettingsPopover({
   // Revealed secrets & transient copy flags for public tunnel cards
   const [revealedPubSecrets, setRevealedPubSecrets] = useState<Record<string, string>>({});
   const [copiedFlags, setCopiedFlags] = useState<Record<string, boolean>>({});
+  const [oauthGrants, setOauthGrants] = useState<OAuthGrantRecord[]>([]);
+  const [oauthLoading, setOauthLoading] = useState<boolean>(false);
+  const [oauthError, setOauthError] = useState<string>('');
   const copyTimersRef = useRef<Record<string, number>>({});
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const generalTabRef = useRef<HTMLButtonElement | null>(null);
@@ -180,6 +196,50 @@ export function GlobalSettingsPopover({
       void hostRpc('set_unsaved_edits', { dirty: false }).catch(() => {});
     }
   }, [discardSignal]);
+
+  const loadOAuthGrants = async (signal?: AbortSignal) => {
+    if (!infra.shieldBaseUrl) return;
+    setOauthLoading(true);
+    setOauthError('');
+    try {
+      const list = await fetchOAuthGrants(infra.shieldBaseUrl, infra.studioToken, signal);
+      if (!signal?.aborted) {
+        setOauthGrants(list);
+      }
+    } catch (err) {
+      if (!signal?.aborted) {
+        setOauthError(friendlyHostError(err, '暂时无法读取已授权应用列表'));
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setOauthLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open || activeSettingsTab !== 'tunnels') return;
+    const ctrl = new AbortController();
+    void loadOAuthGrants(ctrl.signal);
+    return () => ctrl.abort();
+  }, [open, activeSettingsTab, infra.shieldBaseUrl, infra.studioToken]);
+
+  const handleRevokeOAuthGrant = async (grant: OAuthGrantRecord) => {
+    if (busyKey) return;
+    setBusyKey(`revoke_grant_${grant.grant_id}`);
+    try {
+      await revokeOAuthGrant(infra.shieldBaseUrl, infra.studioToken, grant.grant_id);
+      await loadOAuthGrants();
+      onToast(
+        `已撤销「${grant.client_name || formatOAuthPlatformLabel(grant.platform)}」的连接权限`,
+        'info'
+      );
+    } catch (err) {
+      onToast(friendlyHostError(err, '撤销授权失败'), 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   useEffect(() => {
     if (open && activeSettingsTab === 'tunnels' && highlightedTunnelId) {
@@ -333,7 +393,7 @@ export function GlobalSettingsPopover({
       await syncFreshInfra(res);
       if (doneToast) onToast(doneToast, level);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -346,7 +406,6 @@ export function GlobalSettingsPopover({
     try {
       await hostRpc('save_engine_config', {
         browserEnabled: nextVal,
-        BrowserEnabled: nextVal,
       });
       const restartRes = await hostRpc('restart_core');
       if (seq !== browserSyncSeqRef.current) return;
@@ -359,7 +418,7 @@ export function GlobalSettingsPopover({
     } catch (err) {
       if (seq !== browserSyncSeqRef.current) return;
       setOptimisticBrowser(null);
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     }
   };
 
@@ -414,7 +473,7 @@ export function GlobalSettingsPopover({
         onToast(hint || '未检测到本机可用的 Tailscale 地址', 'warning');
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -451,7 +510,7 @@ export function GlobalSettingsPopover({
       void hostRpc('set_unsaved_edits', { dirty: false }).catch(() => {});
       onToast(`✓ 已保存隧道配置「${cleanName}」`, 'success');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -459,15 +518,16 @@ export function GlobalSettingsPopover({
 
   const handleDeletePublicItem = async (tun: PublicTunnelItem) => {
     if (busyKey || tun.IsBuiltin) return;
-    setConfirmDeleteTunnelId(null);
-    resetTunnelForm();
     setBusyKey(`pub_rm_${tun.Id}`);
     try {
       const res = await hostRpc('public_tunnel_item_remove', { tunnelId: tun.Id });
+      // Collapse the inline form only after the host confirmed the removal.
+      resetTunnelForm();
       await syncFreshInfra(res);
       onToast(`已删除隧道「${tun.Name}」`, 'info');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      // Keep the form expanded so the user can retry or cancel.
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -483,7 +543,8 @@ export function GlobalSettingsPopover({
         (t) => t.Id === tun.Id
       );
       if (afterTun?.Running === true) {
-        onToast(`✓ 已连接「${afterTun.Name}」`, 'success');
+        const state = describePublicTunnel(afterTun);
+        onToast(`「${afterTun.Name}」${state.text}`, state.tone === 'ok' ? 'success' : 'info');
       } else {
         onToast(
           afterTun?.ErrorReason || '隧道未能连通，请检查配置',
@@ -491,7 +552,7 @@ export function GlobalSettingsPopover({
         );
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -502,10 +563,47 @@ export function GlobalSettingsPopover({
     setBusyKey(`pub_disc_${tun.Id}`);
     try {
       const res = await hostRpc('public_tunnel_item_disconnect', { tunnelId: tun.Id });
-      await syncFreshInfra(res);
-      onToast(`已断开「${tun.Name}」`, 'info');
+      const freshBundle = await syncFreshInfra(res);
+      const afterTun = getEffectivePublicTunnels(freshBundle || infra).find((t) => t.Id === tun.Id);
+      if (afterTun && describePublicTunnel(afterTun).isOpen) {
+        onToast(afterTun.ErrorReason || '关闭未完成，入口仍然开启，请查看检查详情', 'warning');
+      } else if (afterTun?.MappingState === 'unknown') {
+        onToast('关闭意愿已保存，入口实况仍待确认', 'warning');
+      } else if (afterTun && !afterTun.Running) {
+        onToast(`已关闭「${tun.Name}」`, 'info');
+      } else {
+        onToast('关闭请求已处理，入口实况仍待确认', 'warning');
+      }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleCheckPublicItem = async (tun: PublicTunnelItem) => {
+    if (busyKey) return;
+    setBusyKey(`pub_check_${tun.Id}`);
+    try {
+      const res = await hostRpc('public_tunnel_item_check', { tunnelId: tun.Id });
+      await syncFreshInfra(res);
+      onToast('已读取当前检查状态；平台授权和工具调用需单独验证', 'info');
+    } catch (err) {
+      onToast(friendlyHostError(err), 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAutoRecoverPublicItem = async (tun: PublicTunnelItem, enabled: boolean) => {
+    if (busyKey) return;
+    setBusyKey(`pub_recovery_${tun.Id}`);
+    try {
+      const res = await hostRpc('public_tunnel_item_set_auto_recover', { tunnelId: tun.Id, enabled });
+      await syncFreshInfra(res);
+      onToast(enabled ? '已允许自动恢复；主动关闭仍优先' : '已关闭自动恢复；状态检查继续进行', 'info');
+    } catch (err) {
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -524,7 +622,7 @@ export function GlobalSettingsPopover({
       markCopied(`pub_addr_${tun.Id}`);
       onToast('已复制公网 MCP 地址到剪贴板', 'success');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     }
   };
 
@@ -549,7 +647,7 @@ export function GlobalSettingsPopover({
       }
       setRevealedPubSecrets((prev) => ({ ...prev, [tun.Id]: secret }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     }
   };
 
@@ -568,7 +666,7 @@ export function GlobalSettingsPopover({
       markCopied(`pub_key_${tun.Id}`);
       onToast('已复制启动凭证 Key 到剪贴板', 'success');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     }
   };
 
@@ -727,7 +825,7 @@ export function GlobalSettingsPopover({
                   disabled={Boolean(busyKey)}
                   onClick={() => void handleDeletePublicItem(targetTun)}
                 >
-                  确认删除此隧道?
+                  {busyKey === `pub_rm_${targetTun.Id}` ? '删除中…' : '确认删除此隧道?'}
                 </button>
               ) : (
                 <button
@@ -746,6 +844,7 @@ export function GlobalSettingsPopover({
             <button
               type="button"
               className="th-btn th-btn-secondary"
+              disabled={busyKey === 'pub_save' || Boolean(busyKey?.startsWith('pub_rm_'))}
               onClick={() => resetTunnelForm()}
             >
               取消
@@ -857,7 +956,6 @@ export function GlobalSettingsPopover({
                       () =>
                         hostRpc('save_engine_config', {
                           defaultBrowserProfile: val,
-                          DefaultBrowserProfile: val,
                         }),
                       `新建任务默认载体已设为「${label}」`
                     );
@@ -931,7 +1029,6 @@ export function GlobalSettingsPopover({
                             () =>
                               hostRpc('save_engine_config', {
                                 autoArchiveCompletedMode: opt.value,
-                                AutoArchiveCompletedMode: opt.value,
                               }),
                             `已将完工自动归档设为「${opt.toastLabel}」`
                           );
@@ -1003,7 +1100,6 @@ export function GlobalSettingsPopover({
                             () =>
                               hostRpc('save_engine_config', {
                                 acpDefaultProfile: ag.id,
-                                AcpDefaultProfile: ag.id,
                               }),
                             `默认 CLI 智能体已切换为「${ag.display_name}」`
                           );
@@ -1040,7 +1136,6 @@ export function GlobalSettingsPopover({
                             () =>
                               hostRpc('save_engine_config', {
                                 acpMaxConcurrentPrompts: opt.value,
-                                AcpMaxConcurrentPrompts: opt.value,
                               }),
                             opt.value === 0
                               ? '已关闭本地 CLI 智能体并发派发'
@@ -1111,7 +1206,6 @@ export function GlobalSettingsPopover({
                             () =>
                               hostRpc('save_engine_config', {
                                 startupMode: opt.value,
-                                StartupMode: opt.value,
                               }),
                             opt.toast,
                             opt.value === 'off' ? 'info' : 'success'
@@ -1140,7 +1234,7 @@ export function GlobalSettingsPopover({
                       onResetLayoutDone(freshBundle);
                     })
                     .catch((err) => {
-                      onToast(err instanceof Error ? err.message : String(err), 'error');
+                      onToast(friendlyHostError(err), 'error');
                     })
                     .finally(() => setBusyKey(null));
                 }}
@@ -1154,7 +1248,7 @@ export function GlobalSettingsPopover({
                 disabled={Boolean(busyKey)}
                 onClick={() => {
                   void hostRpc('open_workspace_folder', {}).catch((err) => {
-                    onToast(err instanceof Error ? err.message : String(err), 'error');
+                    onToast(friendlyHostError(err), 'error');
                   });
                 }}
               >
@@ -1172,7 +1266,7 @@ export function GlobalSettingsPopover({
                       await hostRpc('copy_clipboard', { text: 'chrome://extensions' });
                       onToast('已打开扩展目录，并复制 chrome://extensions', 'info');
                     } catch (err) {
-                      onToast(err instanceof Error ? err.message : String(err), 'error');
+                      onToast(friendlyHostError(err), 'error');
                     }
                   })();
                 }}
@@ -1299,18 +1393,11 @@ export function GlobalSettingsPopover({
                   const isEditingThis = editingTunnelId === tun.Id;
                   const isConnectingThis = busyKey === `pub_conn_${tun.Id}`;
                   const isDisconnectingThis = busyKey === `pub_disc_${tun.Id}`;
-                  const phaseLower = (tun.HealthPhase || '').toLowerCase();
-                  const hasError = Boolean(!tun.Running && tun.ErrorReason);
-
-                  const dotClass = tun.Running
-                    ? phaseLower === 'fault'
-                      ? 'is-fault'
-                      : phaseLower === 'degraded' || phaseLower === 'connecting'
-                        ? 'is-warn'
-                        : 'is-ok'
-                    : hasError
-                      ? 'is-fault'
-                      : 'is-off';
+                  const isCheckingThis = busyKey === `pub_check_${tun.Id}`;
+                  const state = describePublicTunnel(tun,
+                    isConnectingThis ? 'starting' : isDisconnectingThis ? 'stopping' : isCheckingThis ? 'checking' : undefined);
+                  const hasError = Boolean(tun.ErrorReason);
+                  const dotClass = `is-${state.tone}`;
 
                   const usedByBadge = formatUsedByBadge(tun.UsedByPlatforms);
                   const addrText =
@@ -1333,7 +1420,7 @@ export function GlobalSettingsPopover({
                       }}
                       className={[
                         'gs-pub-card',
-                        tun.Running ? 'is-running' : '',
+                        state.isOpen ? 'is-running' : '',
                         hasError ? 'has-error' : '',
                         isHighlighted ? 'is-highlighted' : '',
                       ]
@@ -1349,10 +1436,10 @@ export function GlobalSettingsPopover({
                           </span>
                           <span
                             className={`th-strip-badge ${
-                              tun.Running ? 'is-active' : 'is-muted'
+                              state.isOpen ? 'is-active' : 'is-muted'
                             }`}
                           >
-                            {tun.Running ? '运行中' : '未启动'}
+                            {state.text}
                           </span>
                           {usedByBadge && (
                             <span className="th-strip-badge is-usage">
@@ -1362,24 +1449,25 @@ export function GlobalSettingsPopover({
                         </div>
 
                         <div className="gs-pub-card-actions">
-                          {!tun.Running ? (
+                          {!state.isOpen && (
                             <button
                               type="button"
                               className="th-btn th-btn-primary gs-card-btn"
                               disabled={Boolean(busyKey)}
                               onClick={() => void handleConnectPublicItem(tun)}
                             >
-                              {isConnectingThis ? '连接中…' : '启动'}
+                              {isConnectingThis ? '开启中…' : '启动'}
                             </button>
-                          ) : (
+                          )}
+                          {state.canStop && (
                             <>
                               <button
                                 type="button"
                                 className="th-btn th-btn-secondary gs-card-btn"
                                 disabled={Boolean(busyKey)}
-                                onClick={() => void handleConnectPublicItem(tun)}
+                                onClick={() => void handleCheckPublicItem(tun)}
                               >
-                                {isConnectingThis ? '连接中…' : '重连'}
+                                {isCheckingThis ? '检查中…' : '重新检查'}
                               </button>
                               <button
                                 type="button"
@@ -1387,7 +1475,7 @@ export function GlobalSettingsPopover({
                                 disabled={Boolean(busyKey)}
                                 onClick={() => void handleDisconnectPublicItem(tun)}
                               >
-                                {isDisconnectingThis ? '断开中…' : '断开'}
+                                {isDisconnectingThis ? '关闭中…' : '关闭'}
                               </button>
                             </>
                           )}
@@ -1450,17 +1538,49 @@ export function GlobalSettingsPopover({
                         )}
                       </div>
 
-                      {/* Honest Inline Error Strip */}
-                      {hasError && (
-                        <div className="gs-pub-error-strip" role="alert">
-                          <span className="gs-pub-error-icon" aria-hidden="true">
-                            ⚠
-                          </span>
-                          <span className="gs-pub-error-text selectable-copy">
-                            {tun.ErrorReason}
-                          </span>
+                      <div className="gs-pub-card-meta" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                        <span>最近检查：{formatTunnelCheckTime(tun.LastCheckedUtc)}</span>
+                        <span>来源：{formatTunnelCheckSource(tun.CheckSource)}</span>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', marginLeft: 'auto' }}>
+                          <input
+                            type="checkbox"
+                            checked={tun.AutoRecover !== false}
+                            disabled={Boolean(busyKey)}
+                            onChange={(e) => void handleAutoRecoverPublicItem(tun, e.currentTarget.checked)}
+                          />
+                          自动恢复
+                        </label>
+                      </div>
+                      <details className="th-adv-details">
+                        <summary className="th-adv-summary">{hasError ? '检查详情 · 有失败记录' : '检查详情'}</summary>
+                        <div className="gs-pub-card-meta" style={{ display: 'block' }}>
+                          <div>最近成功：{formatTunnelCheckTime(tun.LastSuccessUtc)}</div>
+                          <div>
+                            下次检查：
+                            {!tun.DesiredRunning
+                              ? '入口关闭后不巡检'
+                              : tun.Mode === 'external_url'
+                                ? formatTunnelCheckTime(tun.NextCheckUtc)
+                                : tun.NextCheckUtc
+                                  ? `仅本机映射保活（下次核对：${formatTunnelCheckTime(tun.NextCheckUtc)}）`
+                                  : '仅本机映射保活 · 被动接收外部访问'}
+                          </div>
+                          <div>
+                            {tun.LocalProbeBlocked && tun.CheckSource === 'external_client'
+                              ? '已收到外部平台真实访问验证；本机自测路径受阻（不影响外部平台访问）。'
+                              : tun.LocalProbeBlocked
+                                ? '本机自测路径受阻（不影响外部平台访问）；外部平台首次连接后将自动标绿验证。'
+                                : tun.CheckSource === 'external_client'
+                                  ? '已收到外部平台真实访问记录，本次开启期间保持有效。'
+                                  : '本机公网路径检查通过，不代表外部平台已授权或已调用工具。'}
+                          </div>
                         </div>
-                      )}
+                        {hasError && (
+                          <div className="gs-pub-error-strip">
+                            <span className="gs-pub-error-text selectable-copy">{tun.ErrorReason}</span>
+                          </div>
+                        )}
+                      </details>
 
                       {/* Inline Edit Form (Custom Tunnels Only) */}
                       {isEditingThis && !tun.IsBuiltin && renderInlinePublicTunnelForm(tun)}
@@ -1469,6 +1589,99 @@ export function GlobalSettingsPopover({
                 })}
               </div>
             </div>
+
+            {/* Bottom Section: 已授权应用与连接权限 (Ticket 10 Desktop Consent Grants) */}
+            {(() => {
+              const activeGrants = oauthGrants.filter(
+                (g) => (g.status || '').toLowerCase() === 'active'
+              );
+              const inactiveCount = oauthGrants.length - activeGrants.length;
+              return (
+                <div className="gs-section-card gs-pub-section">
+                  <div className="gs-pub-section-head">
+                    <div className="gs-pub-section-title-wrap">
+                      <span className="gs-section-heading">
+                        {`已授权应用 (${activeGrants.length})`}
+                      </span>
+                      <span className="gs-pub-section-sub">
+                        网页端通过桌面确认接入的工具连接，可随时撤销
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="th-inline-toggle-btn"
+                      disabled={oauthLoading}
+                      onClick={() => void loadOAuthGrants()}
+                    >
+                      {oauthLoading ? '刷新中…' : '↻ 刷新'}
+                    </button>
+                  </div>
+
+                  {oauthError ? (
+                    <div className="gs-oauth-empty">{oauthError}</div>
+                  ) : activeGrants.length === 0 ? (
+                    <div className="gs-oauth-empty">
+                      {oauthLoading
+                        ? '正在读取授权记录…'
+                        : '暂无有效授权。当 Gemini 或 Claude 等网页初次接入时，桌面端会自动弹窗让你确认。'}
+                    </div>
+                  ) : (
+                    <div className="gs-pub-cards-list">
+                      {activeGrants.map((g) => {
+                        const revokingThis = busyKey === `revoke_grant_${g.grant_id}`;
+                        return (
+                          <div key={g.grant_id} className="gs-pub-card gs-oauth-card">
+                            <div className="gs-pub-card-top">
+                              <div className="gs-pub-card-title-wrap">
+                                <span className="oauth-plat-pill is-compact">
+                                  {formatOAuthPlatformLabel(g.platform)}
+                                </span>
+                                <span className="gs-pub-card-name">
+                                  {g.client_name || '外部网页应用'}
+                                </span>
+                                <span className="th-strip-badge is-active">已授权</span>
+                              </div>
+
+                              <button
+                                type="button"
+                                className="th-btn th-btn-secondary gs-card-btn"
+                                disabled={Boolean(busyKey)}
+                                onClick={() => void handleRevokeOAuthGrant(g)}
+                              >
+                                {revokingThis ? '撤销中…' : '立即撤销'}
+                              </button>
+                            </div>
+
+                            <div className="gs-pub-card-meta">
+                              <span>{`权限：${formatOAuthPermissionLabel(g.permission)}`}</span>
+                              <span className="th-meta-sep">·</span>
+                              <span>{`时长：${formatOAuthLifetimeLabel(g.lifetime)}`}</span>
+                              <span className="th-meta-sep">·</span>
+                              <span>{`到期：${formatOAuthExpiryText(g.expires_at)}`}</span>
+                            </div>
+
+                            {g.resource && (
+                              <div className="gs-pub-card-meta">
+                                <span className="gs-pub-addr-val truncate-1" title={g.resource}>
+                                  {`入口：${g.resource}`}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {inactiveCount > 0 && (
+                    <div className="gs-oauth-footnote">
+                      {`另有 ${inactiveCount} 条已过期或已撤销的历史记录`}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
       </div>

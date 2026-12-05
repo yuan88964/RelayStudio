@@ -1,6 +1,14 @@
 ﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if (-not (Get-Command -Name 'ConvertFrom-JsonCompat' -CommandType Function -ErrorAction SilentlyContinue)) {
+    $compatRoot = if ($PSScriptRoot) { $PSScriptRoot } else { [AppDomain]::CurrentDomain.BaseDirectory }
+    $compatPath = Join-Path $compatRoot 'RelayCompat.ps1'
+    if (Test-Path -LiteralPath $compatPath) {
+        . $compatPath
+    }
+}
+
 $script:BaseDirectory = ''
 $script:HostContext = $null
 $script:StudioToken = ''
@@ -66,11 +74,19 @@ function Initialize-RelayHostBridge {
     }
     [IO.Directory]::CreateDirectory($effDataRoot) | Out-Null
 
+    $compatInBase = Join-Path $script:BaseDirectory 'RelayCompat.ps1'
+    if ((-not (Get-Command -Name 'ConvertFrom-JsonCompat' -CommandType Function -ErrorAction SilentlyContinue)) -and (Test-Path -LiteralPath $compatInBase)) {
+        . $compatInBase
+    }
+
     $modulePath = Join-Path $script:BaseDirectory 'ConnectionManager.psm1'
     if (-not (Test-Path -LiteralPath $modulePath)) {
         throw "未找到核心模块: $modulePath"
     }
     Import-Module $modulePath -Force -DisableNameChecking
+
+    # A12: make sure .NET Framework WebRequest stack (5.1 host) can talk TLS 1.2 regardless of host defaults.
+    try { [void](Enable-Tls12) } catch { }
 
     $script:HostContext = New-ConnectionContext -DataRoot $effDataRoot -ReleaseRoot $script:BaseDirectory -Isolated:$Isolated
     $script:SkipBootServices = [bool]$SkipBootServices
@@ -105,14 +121,14 @@ function Ensure-RelayStudioToken {
     $tok = ''
     if (Test-Path -LiteralPath $tokenPath) {
         try {
-            $tok = ([IO.File]::ReadAllText($tokenPath, [Text.Encoding]::UTF8)).Trim()
+            $tok = (Read-Utf8File $tokenPath).Trim()
         } catch {
             $tok = ''
         }
     }
     if (-not $tok) {
         $tok = [Guid]::NewGuid().ToString('N')
-        [IO.File]::WriteAllText($tokenPath, $tok, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Utf8File -Path $tokenPath -Text $tok
     }
     $script:StudioToken = $tok
     $env:RELAYSTUDIO_LOCAL_TOKEN = $script:StudioToken
@@ -131,8 +147,9 @@ function Test-RpcHasParam {
     )
     if ($null -eq $ParamsObj) { return $false }
     if ($ParamsObj -is [System.Collections.IDictionary]) {
+        $dictKeys = @($ParamsObj.Keys)
         foreach ($cand in $CandidateNames) {
-            foreach ($k in $ParamsObj.Keys) {
+            foreach ($k in $dictKeys) {
                 if ([string]::Equals([string]$k, $cand, [StringComparison]::OrdinalIgnoreCase)) {
                     return $true
                 }
@@ -140,6 +157,7 @@ function Test-RpcHasParam {
         }
         return $false
     }
+    if ($ParamsObj -is [string] -or $ParamsObj -is [ValueType] -or $ParamsObj -is [Array]) { return $false }
     foreach ($cand in $CandidateNames) {
         foreach ($prop in $ParamsObj.PSObject.Properties) {
             if ([string]::Equals($prop.Name, $cand, [StringComparison]::OrdinalIgnoreCase)) {
@@ -151,32 +169,42 @@ function Test-RpcHasParam {
 }
 
 function Get-RpcParam {
+    # Works on PSCustomObject (ConvertFrom-JsonCompat output) and IDictionary (hashtable / OrderedDictionary)
+    # params. Candidate names are matched case-insensitively; within a dictionary an exact-case key wins.
+    # Returns with the unary comma so array values (incl. single-element arrays) are NOT unwrapped (A14).
+    # Callers that need an array must capture first: `$v = ConvertTo-Array (Get-RpcParam ...)` -- do NOT write
+    # `@(Get-RpcParam ...)`, which would wrap the returned array into another array.
     param(
         $ParamsObj,
         [string[]]$CandidateNames,
         $DefaultValue = $null
     )
-    if ($null -eq $ParamsObj) { return $DefaultValue }
+    if ($null -eq $ParamsObj) { return , $DefaultValue }
     if ($ParamsObj -is [System.Collections.IDictionary]) {
+        $dictKeys = @($ParamsObj.Keys)
         foreach ($cand in $CandidateNames) {
-            foreach ($k in $ParamsObj.Keys) {
+            foreach ($k in $dictKeys) {
+                if ([string]::Equals([string]$k, $cand, [StringComparison]::Ordinal)) {
+                    return , $ParamsObj[$k]
+                }
+            }
+            foreach ($k in $dictKeys) {
                 if ([string]::Equals([string]$k, $cand, [StringComparison]::OrdinalIgnoreCase)) {
-                    $v = $ParamsObj[$k]
-                    if ($null -ne $v) { return $v }
-                    return $null
+                    return , $ParamsObj[$k]
                 }
             }
         }
-        return $DefaultValue
+        return , $DefaultValue
     }
+    if ($ParamsObj -is [string] -or $ParamsObj -is [ValueType] -or $ParamsObj -is [Array]) { return , $DefaultValue }
     foreach ($cand in $CandidateNames) {
         foreach ($prop in $ParamsObj.PSObject.Properties) {
             if ([string]::Equals($prop.Name, $cand, [StringComparison]::OrdinalIgnoreCase)) {
-                return $prop.Value
+                return , $prop.Value
             }
         }
     }
-    return $DefaultValue
+    return , $DefaultValue
 }
 
 function Get-RpcBoolParam {
@@ -203,6 +231,42 @@ function Get-RpcBoolParam {
         return $false
     }
     return [bool]$val
+}
+
+function ConvertTo-HostIsoUtcString {
+    # Engine-independent timestamp -> string. DateTime/DateTimeOffset become ISO-8601 UTC ('o');
+    # strings are passed through untouched; $null becomes ''.
+    param([AllowNull()]$Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [DateTimeOffset]) { return $Value.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture) }
+    if ($Value -is [DateTime]) {
+        $dtVal = [DateTime]$Value
+        if ($dtVal.Kind -eq [DateTimeKind]::Unspecified) { $dtVal = [DateTime]::SpecifyKind($dtVal, [DateTimeKind]::Utc) }
+        return $dtVal.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    return [string]$Value
+}
+
+function ConvertTo-HostUtcDateTimeOffset {
+    # Engine-independent timestamp parse (A4): accepts DateTime / DateTimeOffset / ISO string.
+    # Strings are parsed with the invariant culture; strings without an offset are assumed to be UTC.
+    # Returns $null when the value is empty or unparseable.
+    param([AllowNull()]$Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTimeOffset]) { return $Value.ToUniversalTime() }
+    if ($Value -is [DateTime]) {
+        $dtVal = [DateTime]$Value
+        if ($dtVal.Kind -eq [DateTimeKind]::Unspecified) { $dtVal = [DateTime]::SpecifyKind($dtVal, [DateTimeKind]::Utc) }
+        return ([DateTimeOffset]$dtVal.ToUniversalTime())
+    }
+    $strVal = ([string]$Value).Trim()
+    if (-not $strVal) { return $null }
+    $parsedDto = [DateTimeOffset]::MinValue
+    $dtStyles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AllowWhiteSpaces
+    if ([DateTimeOffset]::TryParse($strVal, [Globalization.CultureInfo]::InvariantCulture, $dtStyles, [ref]$parsedDto)) {
+        return $parsedDto.ToUniversalTime()
+    }
+    return $null
 }
 
 function ConvertTo-SafeProfilesBundle {
@@ -307,7 +371,7 @@ function Resolve-RunningOpenAiTunnelIdentity {
     $stateEndpoint = ''
     if ($script:HostContext.StatePath -and (Test-Path -LiteralPath $script:HostContext.StatePath)) {
         try {
-            $stObj = [IO.File]::ReadAllText($script:HostContext.StatePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $stObj = ConvertFrom-JsonCompat (Read-Utf8File $script:HostContext.StatePath)
             if ($null -ne $stObj) {
                 if ($stObj.PSObject.Properties['tunnel_id'] -and $stObj.tunnel_id) {
                     $stateTunnelId = ([string]$stObj.tunnel_id).Trim()
@@ -323,7 +387,7 @@ function Resolve-RunningOpenAiTunnelIdentity {
     }
     if ((-not $stateTunnelId) -and $script:HostContext.ProfilePath -and (Test-Path -LiteralPath $script:HostContext.ProfilePath)) {
         try {
-            $profYaml = [IO.File]::ReadAllText($script:HostContext.ProfilePath, [Text.Encoding]::UTF8)
+            $profYaml = Read-Utf8File $script:HostContext.ProfilePath
             if ($profYaml -match '(?m)^\s*tunnel_id:\s*"?([^"\r\n]+)"?\s*$') {
                 $stateTunnelId = $Matches[1].Trim()
             }
@@ -398,6 +462,57 @@ function Resolve-RunningOpenAiTunnelIdentity {
     }
 }
 
+function Test-PrivateShieldBridgeHealthy {
+    param(
+        $Settings,
+        [int]$ShieldPort,
+        [System.Collections.Generic.HashSet[int]]$OpenPorts = $null,
+        [switch]$TcpOnly
+    )
+    $activeProfileText = if ($script:HostContext -and $script:HostContext.ProfilePath -and (Test-Path -LiteralPath $script:HostContext.ProfilePath)) {
+        Read-Utf8File $script:HostContext.ProfilePath
+    } else { '' }
+    $privPort = 0; $shieldPid = 0; $shieldTicks = 0L
+    if ($script:HostContext -and $script:HostContext.StatePath -and (Test-Path -LiteralPath $script:HostContext.StatePath)) {
+        try {
+            $rt = ConvertFrom-JsonCompat -Json (Read-Utf8File $script:HostContext.StatePath)
+            if ($rt) {
+                if ($rt.PSObject.Properties.Name -contains 'private_shield_port') { $privPort = [int]$rt.private_shield_port }
+                if ($rt.PSObject.Properties.Name -contains 'shield_pid') { $shieldPid = [int]$rt.shield_pid }
+                if ($rt.PSObject.Properties.Name -contains 'shield_start_ticks') { $shieldTicks = [long]$rt.shield_start_ticks }
+            }
+        } catch { }
+    }
+    $usesPrivate = ($privPort -gt 0) -and ($activeProfileText -match (':' + $privPort + '/mcp'))
+    $usesPublic = ($activeProfileText -match (':' + $ShieldPort + '/mcp'))
+    if (-not $usesPrivate -and -not $usesPublic) { return $true }
+
+    if ($TcpOnly) {
+        $pubOpen = if ($OpenPorts) { $OpenPorts.Contains($ShieldPort) } else { Test-LocalTcpPortOpen -Port $ShieldPort }
+        if (-not $pubOpen) { return $false }
+        if ($usesPrivate) {
+            $privOpen = if ($OpenPorts) { $OpenPorts.Contains($privPort) } else { Test-LocalTcpPortOpen -Port $privPort }
+            if (-not $privOpen) { return $false }
+            if ($shieldPid -gt 0 -and $shieldTicks -gt 0 -and ((Get-ProcessStartTicksSafe -ProcessId $shieldPid) -ne $shieldTicks)) {
+                return $false
+            }
+        }
+        return $true
+    }
+
+    if ($usesPrivate) {
+        $shieldProbe = Invoke-ConnectionProbe "http://127.0.0.1:$ShieldPort/shieldz" -TimeoutMs 900
+        if ($shieldProbe.Status -ne 200 -or ($shieldProbe.Body -notmatch '"private_transport"\s*:\s*true')) { return $false }
+        if (-not (Test-LocalTcpPortOpen -Port $privPort)) { return $false }
+        if ($shieldPid -gt 0 -and $shieldTicks -gt 0 -and ((Get-ProcessStartTicksSafe -ProcessId $shieldPid) -ne $shieldTicks)) {
+            return $false
+        }
+        return $true
+    }
+
+    return (Test-LocalUrlPortOpen "http://127.0.0.1:$ShieldPort")
+}
+
 function Get-FastConnectionDisplaySummary {
     param(
         $Settings,
@@ -459,7 +574,8 @@ function Get-FastConnectionDisplaySummary {
         } elseif ($healthOpen) {
             $running = $true
             $uiUrl = "http://127.0.0.1:$healthPort/ui"
-            if ($shieldOpen) {
+            $bridgeHealthy = Test-PrivateShieldBridgeHealthy -Settings $Settings -ShieldPort $shieldPort -OpenPorts $openPorts -TcpOnly
+            if ($bridgeHealthy) {
                 $tunnelText = '已就绪'
                 $sessionText = '● 实时通道运行中'
                 $sessionColor = '#16A34A'
@@ -529,22 +645,16 @@ function Get-FastConnectionDisplaySummary {
             $readyStatus = [int]$ready.Status
         }
         if ($readyStatus -eq 200) {
-            $activeProfileText = if (Test-Path -LiteralPath $script:HostContext.ProfilePath) { [IO.File]::ReadAllText($script:HostContext.ProfilePath) } else { '' }
-            if ($activeProfileText -match (':' + $shieldPort + '/mcp')) {
-                if (Test-LocalUrlPortOpen "http://127.0.0.1:$shieldPort") {
-                    $tunnelText = '已就绪'
-                    $sessionText = '● 实时通道运行中'
-                    $sessionColor = '#16A34A'
-                } else {
-                    $tunnelText = '已就绪（本地桥接异常）'
-                    $sessionText = '● 本地桥接核心未响应 · 请点击「重新连接」'
-                    $sessionColor = '#B42318'
-                    $isFault = $true
-                }
-            } else {
+            $bridgeHealthy = Test-PrivateShieldBridgeHealthy -Settings $Settings -ShieldPort $shieldPort
+            if ($bridgeHealthy) {
                 $tunnelText = '已就绪'
                 $sessionText = '● 实时通道运行中'
                 $sessionColor = '#16A34A'
+            } else {
+                $tunnelText = '已就绪（本地桥接异常）'
+                $sessionText = '● 本地桥接核心未响应 · 请点击「重新连接」'
+                $sessionColor = '#B42318'
+                $isFault = $true
             }
         } else {
             $tunnelText = '连接中 / 尚未就绪'
@@ -627,7 +737,8 @@ function Get-RelayHostInfraBundle {
     param(
         [switch]$DeepPublicProbe,
         [switch]$ForceDisplayProbe,
-        [switch]$TcpListenersOnly
+        [switch]$TcpListenersOnly,
+        [switch]$DeferDiscovery
     )
     Assert-RelayHostBridgeReady
     Ensure-RelayStudioToken
@@ -646,7 +757,7 @@ function Get-RelayHostInfraBundle {
     $pubRunning = [bool]$pubRaw.Running
     $pubUrl = [string]$pubRaw.Url
     $pubPid = [int]$pubRaw.ProcessId
-    $pubStartedAt = $(if ($null -ne $pubRaw.StartedAt) { [string]$pubRaw.StartedAt } else { '' })
+    $pubStartedAt = ConvertTo-HostIsoUtcString $pubRaw.StartedAt
     $pubStatus = [string]$pubRaw.Status
     $pubMode = [string]$pubRaw.Mode
     $pubModeLabel = [string]$pubRaw.ModeLabel
@@ -655,25 +766,11 @@ function Get-RelayHostInfraBundle {
     $pubPhase = [string]$pubRaw.HealthPhase
     $pubRtt = [int]$pubRaw.PublicRttMs
     $pubIngress = [string]$pubRaw.VerifiedIngressIp
-    $pubCheckedUtc = [string]$pubRaw.LastCheckedUtc
+    # A4: LastCheckedUtc may arrive as String (5.1 / ConvertFrom-JsonCompat) or DateTime (7 ConvertFrom-Json).
+    # Normalise to an ISO-8601 UTC string first; never rely on [string]$dateTime (culture-dependent, drops 'Z').
+    $pubCheckedUtc = ConvertTo-HostIsoUtcString $pubRaw.LastCheckedUtc
 
-    if ($DeepPublicProbe -and (-not $script:HostContext.Isolated) -and $pubRaw.Url -and $pubRaw.Mode -in @('tailscale', 'external_fixed')) {
-        $checkedDto = [DateTimeOffset]::MinValue
-        $isFreshCheck = ($pubCheckedUtc -and [DateTimeOffset]::TryParse($pubCheckedUtc, [ref]$checkedDto) -and (([DateTimeOffset]::UtcNow - $checkedDto).TotalSeconds -lt 15.0))
-        if (-not $isFreshCheck) {
-            try {
-                $edge = Test-PublicMcpEdgeHealth -Url ([string]$pubRaw.Url) -Context $script:HostContext -TimeoutMs 8000
-                if ($edge) {
-                    $pubRunning = [bool]$edge.Reachable
-                    $pubPhase = [string]$edge.Phase
-                    $pubStatus = if (-not $edge.Reachable) { '离线' } elseif ($edge.Phase -eq 'Degraded') { '偏慢' } else { '在线' }
-                    $pubRtt = [int]$edge.PublicRttMs
-                    $pubIngress = [string]$edge.IngressIp
-                    $pubCheckedUtc = [DateTime]::UtcNow.ToString('o')
-                }
-            } catch { }
-        }
-    }
+    # Public reachability is owned by the pool; it must never replace mapping truth.
 
     if (-not $pubRunning) {
         $runningPoolItems = @($pubPoolBundle.PublicTunnels | Where-Object { $_ -and $_.Running })
@@ -743,8 +840,24 @@ function Get-RelayHostInfraBundle {
         DefaultBrowserProfile    = [string]$ecfgRaw.DefaultBrowserProfile
     })
 
-    $bProfs = Get-CachedHostBrowserProfiles
-    $cliAgents = Get-CachedHostCliAgents -Settings $settings
+    if ($DeferDiscovery) {
+        # First paint uses saved configuration; the existing background boot_init
+        # refreshes the actual browser and executable inventory after the UI is visible.
+        $bProfs = if ($null -ne $script:CachedBrowserProfiles) { @($script:CachedBrowserProfiles) } else {
+            $defaultProfile = [string]$safeEcfg.DefaultBrowserProfile
+            if (-not $defaultProfile) { $defaultProfile = 'Desktop:ChatGPT' }
+            [pscustomobject]([ordered]@{
+                Id = $defaultProfile
+                Label = $(if ($defaultProfile -eq 'Desktop:ChatGPT') { 'ChatGPT 桌面端' } else { $defaultProfile -replace ':', ' · ' })
+                UserName = ''
+                IsDefault = $true
+            })
+        }
+        $cliAgents = [object[]]@(if ($null -ne $script:CachedCliAgents) { $script:CachedCliAgents })
+    } else {
+        $bProfs = Get-CachedHostBrowserProfiles
+        $cliAgents = Get-CachedHostCliAgents -Settings $settings
+    }
 
     $sysTheme = ([string](Get-SystemThemePreference)).ToLowerInvariant()
     $themeMode = ([string]$layout.ThemeMode).ToLowerInvariant()
@@ -783,7 +896,7 @@ function Invoke-RelayHostRpcObject {
         'get_fast_bootstrap' {
             Ensure-RelayStudioToken
             $script:DisplaySummaryCache = $null
-            return (Get-RelayHostInfraBundle -ForceDisplayProbe -TcpListenersOnly)
+            return (Get-RelayHostInfraBundle -ForceDisplayProbe -TcpListenersOnly -DeferDiscovery)
         }
 
         'boot_init' {
@@ -793,38 +906,28 @@ function Invoke-RelayHostRpcObject {
             if ((-not $script:SkipBootServices) -and (-not $script:HostContext.Isolated)) {
                 try { [void](Start-OfficialCoreIfNeeded $script:HostContext $settings) } catch { }
                 $coreEp = try { Get-OfficialCoreEndpoint $settings } catch { 'http://127.0.0.1:8765/mcp' }
-                if (-not (Test-LocalUrlPortOpen "http://127.0.0.1:$shieldPort")) {
-                    try { [void](Start-ReadOnlyShield $script:HostContext $settings $coreEp) } catch { }
-                }
                 $profs = Get-ConnectionProfiles $script:HostContext $settings
                 $enPlats = @($profs.EnabledPlatforms)
+                $willAutoConnectChatGpt = $false
                 if ($enPlats -contains 'chatgpt') {
                     $actChat = $profs.Profiles | Where-Object { $_.Platform -eq 'chatgpt' -and $_.IsActive } | Select-Object -First 1
                     $dispNow = Get-FastConnectionDisplaySummary -Settings $settings -ForceProbe
                     if ($actChat -and $actChat.HasKey -and $actChat.TunnelId -and (-not $dispNow.Running)) {
-                        try { [void](Start-ConnectionTunnel $script:HostContext $settings) } catch { }
+                        $willAutoConnectChatGpt = $true
                     }
+                }
+                if ($willAutoConnectChatGpt) {
+                    try { [void](Start-ConnectionTunnel $script:HostContext $settings) } catch { }
+                }
+                if (-not (Test-LocalUrlPortOpen "http://127.0.0.1:$shieldPort")) {
+                    try { [void](Start-ReadOnlyShield $script:HostContext $settings $coreEp) } catch { }
                 }
                 try { [void](Repair-RelayProcessPriority $script:HostContext $settings) } catch { }
                 $script:DisplaySummaryCache = $null
             }
             if (-not $script:SkipBootServices) {
-                $pubPool = Get-PublicTunnelsPool -Context $script:HostContext -Settings $settings
-                foreach ($dIt in @($pubPool.Items | Where-Object { $_ -and $_.DesiredRunning })) {
-                    $curRt = Get-PublicTunnelItemRuntimeState -Context $script:HostContext -Item $dIt
-                    $needStartItem = (-not $curRt.Running)
-                    if ($curRt.Running -and (-not $script:HostContext.Isolated) -and $curRt.EffectiveUrl -and ($dIt.Mode -in @('tailscale', 'external_url'))) {
-                        try {
-                            $ec = Test-PublicMcpEdgeHealth -Url ([string]$curRt.EffectiveUrl) -Context $script:HostContext -TimeoutMs 3500
-                            if (-not $ec.Reachable) { $needStartItem = $true }
-                        } catch { }
-                    }
-                    if ($needStartItem) {
-                        try {
-                            [void](Start-PublicTunnelItem -Context $script:HostContext -TunnelId ([string]$dIt.Id) -Port $shieldPort -SkipDesiredStateUpdate)
-                        } catch { }
-                    }
-                }
+                # Reconcile mapping evidence once; access failure never restarts an existing mapping.
+                [void](Invoke-PublicTunnelMaintenance -Context $script:HostContext -Port $shieldPort -AllowRecovery $true)
             }
             return (Get-RelayHostInfraBundle -ForceDisplayProbe)
         }
@@ -874,7 +977,7 @@ function Invoke-RelayHostRpcObject {
                 }
             }
             if (Test-RpcHasParam $layoutSrc @('Panes', 'panes')) {
-                $rawPanes = @(Get-RpcParam $layoutSrc @('Panes', 'panes') @())
+                $rawPanes = ConvertTo-Array (Get-RpcParam $layoutSrc @('Panes', 'panes') @())
                 $normPanes = New-Object 'System.Collections.Generic.List[object]'
                 $idx = 101
                 foreach ($rp in $rawPanes) {
@@ -1113,7 +1216,9 @@ function Invoke-RelayHostRpcObject {
                 $settings = Read-ConnectionSettings $script:HostContext
             }
             if (-not $script:HostContext.Isolated) {
-                if (@(Get-RelatedTunnelProcesses $script:HostContext $settings).Count -gt 0) {
+                $hasRunningRelated = (@(Get-RelatedTunnelProcesses $script:HostContext $settings).Count -gt 0)
+                Assert-ConnectionTunnelReadyToStart -Context $script:HostContext -Settings $settings -IgnoreOwnedTunnelPort:$hasRunningRelated
+                if ($hasRunningRelated) {
                     [void](Stop-ConnectionTunnel $script:HostContext $settings)
                     $hPort = if ($settings.PSObject.Properties['health_port'] -and [int]$settings.health_port -gt 0) { [int]$settings.health_port } else { 8789 }
                     $stopDeadline = [DateTime]::UtcNow.AddMilliseconds(1500)
@@ -1210,6 +1315,23 @@ function Invoke-RelayHostRpcObject {
             return (Get-RelayHostInfraBundle)
         }
 
+        'public_tunnel_item_check' {
+            $tunId = [string](Get-RpcParam $Params @('tunnelId', 'TunnelId', 'id', 'Id') '')
+            if (-not $tunId.Trim()) { throw '未指定要检查的公网隧道编号。' }
+            $settings = Read-ConnectionSettings $script:HostContext
+            $sPort = if ($settings.PSObject.Properties['shield_port'] -and [int]$settings.shield_port -gt 0) { [int]$settings.shield_port } else { 8766 }
+            [void](Invoke-PublicTunnelItemCheck -Context $script:HostContext -TunnelId $tunId.Trim() -Port $sPort)
+            return (Get-RelayHostInfraBundle)
+        }
+
+        'public_tunnel_item_set_auto_recover' {
+            $tunId = [string](Get-RpcParam $Params @('tunnelId', 'TunnelId', 'id', 'Id') '')
+            if (-not $tunId.Trim()) { throw '未指定要设置的公网隧道编号。' }
+            $enabled = Get-RpcBoolParam $Params @('enabled', 'Enabled') $true
+            [void](Set-PublicTunnelItemAutoRecover -Context $script:HostContext -TunnelId $tunId.Trim() -AutoRecover $enabled)
+            return (Get-RelayHostInfraBundle)
+        }
+
         'public_tunnel_item_connect' {
             $settings = Read-ConnectionSettings $script:HostContext
             $sPort = if ($settings.PSObject.Properties['shield_port'] -and [int]$settings.shield_port -gt 0) { [int]$settings.shield_port } else { 8766 }
@@ -1266,17 +1388,24 @@ function Invoke-RelayHostRpcObject {
             if (-not $script:HostContext.Isolated) {
                 try { [void](Start-OfficialCoreIfNeeded $script:HostContext $settings) } catch { }
                 $coreEp = try { Get-OfficialCoreEndpoint $settings } catch { 'http://127.0.0.1:8765/mcp' }
-                if (-not (Test-LocalUrlPortOpen "http://127.0.0.1:$sPort")) {
-                    try { [void](Start-ReadOnlyShield $script:HostContext $settings $coreEp) } catch { }
-                }
                 $profs = Get-ConnectionProfiles $script:HostContext $settings
                 $enPlats = @($profs.EnabledPlatforms)
                 if ($enPlats -contains 'chatgpt') {
                     $actChat = $profs.Profiles | Where-Object { $_.Platform -eq 'chatgpt' -and $_.IsActive } | Select-Object -First 1
                     if ($actChat -and $actChat.HasKey -and $actChat.TunnelId) {
-                        try { [void](Stop-ConnectionTunnel $script:HostContext $settings) } catch { }
-                        try { [void](Start-ConnectionTunnel $script:HostContext $settings) } catch { }
+                        $preflightOk = $false
+                        try {
+                            Assert-ConnectionTunnelReadyToStart -Context $script:HostContext -Settings $settings -IgnoreOwnedTunnelPort
+                            $preflightOk = $true
+                        } catch { $preflightOk = $false }
+                        if ($preflightOk) {
+                            try { [void](Stop-ConnectionTunnel $script:HostContext $settings) } catch { }
+                            try { [void](Start-ConnectionTunnel $script:HostContext $settings) } catch { }
+                        }
                     }
+                }
+                if (-not (Test-LocalUrlPortOpen "http://127.0.0.1:$sPort")) {
+                    try { [void](Start-ReadOnlyShield $script:HostContext $settings $coreEp) } catch { }
                 }
                 if ((Get-PublicMcpTunnelState $script:HostContext).Running) {
                     $pubProf = $profs.Profiles | Where-Object { $_.Platform -in @('gemini', 'claude') -and $_.IsActive } | Select-Object -First 1
@@ -1342,9 +1471,18 @@ function Invoke-RelayHostRpcObject {
             $cmdPath = [string](Get-RpcParam $Params @('path', 'Path', 'commandPath', 'CommandPath', 'command', 'Command') '')
             $dispName = [string](Get-RpcParam $Params @('displayName', 'DisplayName', 'name', 'Name') '')
             $cliArgs = @(if (Test-RpcHasParam $Params @('args', 'Args')) {
-                @(Get-RpcParam $Params @('args', 'Args') @()) | ForEach-Object { [string]$_ }
+                $rawArgList = ConvertTo-Array (Get-RpcParam $Params @('args', 'Args') @())
+                foreach ($argItem in $rawArgList) { [string]$argItem }
             })
-            [void](Add-CustomCliAgent -Context $script:HostContext -CommandPath $cmdPath -DisplayName $dispName -Args $cliArgs)
+            $addRes = Add-CustomCliAgent -Context $script:HostContext -CommandPath $cmdPath -DisplayName $dispName -Args $cliArgs
+            if ($cliArgs.Count -gt 0 -and $null -ne $addRes -and $addRes.PSObject.Properties['AddedAgent'] -and $null -ne $addRes.AddedAgent -and @($addRes.AddedAgent.args).Count -eq 0) {
+                # Work around non-CmdletBinding $Args automatic variable clobber in Add-CustomCliAgent
+                $addRes.AddedAgent.args = [string[]]@($cliArgs)
+                if ($addRes.PSObject.Properties['Settings'] -and $null -ne $addRes.Settings -and $script:HostContext.SettingsPath) {
+                    Write-Utf8File -Path $script:HostContext.SettingsPath -Text (ConvertTo-JsonSafe -InputObject $addRes.Settings -Depth 32)
+                    [void](Get-DetectedCliAgents -ForceRescan -Settings $addRes.Settings -Context $script:HostContext)
+                }
+            }
             $script:CachedCliAgents = $null
             return (Get-RelayHostInfraBundle)
         }
@@ -1356,9 +1494,17 @@ function Invoke-RelayHostRpcObject {
             }
             $dispName = [string](Get-RpcParam $Params @('displayName', 'DisplayName', 'name', 'Name') '')
             $cliArgs = @(if (Test-RpcHasParam $Params @('args', 'Args')) {
-                @(Get-RpcParam $Params @('args', 'Args') @()) | ForEach-Object { [string]$_ }
+                $rawArgList = ConvertTo-Array (Get-RpcParam $Params @('args', 'Args') @())
+                foreach ($argItem in $rawArgList) { [string]$argItem }
             })
-            [void](Add-CustomCliAgent -Context $script:HostContext -CommandPath $cmdPath -DisplayName $dispName -Args $cliArgs)
+            $addRes = Add-CustomCliAgent -Context $script:HostContext -CommandPath $cmdPath -DisplayName $dispName -Args $cliArgs
+            if ($cliArgs.Count -gt 0 -and $null -ne $addRes -and $addRes.PSObject.Properties['AddedAgent'] -and $null -ne $addRes.AddedAgent -and @($addRes.AddedAgent.args).Count -eq 0) {
+                $addRes.AddedAgent.args = [string[]]@($cliArgs)
+                if ($addRes.PSObject.Properties['Settings'] -and $null -ne $addRes.Settings -and $script:HostContext.SettingsPath) {
+                    Write-Utf8File -Path $script:HostContext.SettingsPath -Text (ConvertTo-JsonSafe -InputObject $addRes.Settings -Depth 32)
+                    [void](Get-DetectedCliAgents -ForceRescan -Settings $addRes.Settings -Context $script:HostContext)
+                }
+            }
             $script:CachedCliAgents = $null
             return [pscustomobject]([ordered]@{
                 cancelled = $false
@@ -1480,6 +1626,10 @@ function Invoke-RelayHostRpcObject {
             return [pscustomobject]([ordered]@{ ok = $true })
         }
 
+        'focus_window' {
+            return [pscustomobject]([ordered]@{ ok = $true })
+        }
+
         default {
             throw "未知的 HostBridge RPC 方法: $normMethod"
         }
@@ -1493,9 +1643,14 @@ function Invoke-RelayHostRpc {
         if (-not $RequestJson -or -not $RequestJson.Trim()) {
             throw '空的 RPC 请求负载。'
         }
-        $reqObj = $RequestJson | ConvertFrom-Json
-        $reqId = if ($reqObj -and $reqObj.PSObject.Properties['id'] -and $null -ne $reqObj.id) { [string]$reqObj.id } else { '' }
-        $method = if ($reqObj -and $reqObj.PSObject.Properties['method'] -and $reqObj.method) { [string]$reqObj.method } else { '' }
+        # A1: tolerant parse -- the frontend may send case-duplicate keys ({"profileId":..,"ProfileId":..}),
+        # which makes plain ConvertFrom-Json throw in BOTH 5.1 and 7. First key wins; ISO dates stay strings.
+        $reqObj = ConvertFrom-JsonCompat $RequestJson
+        if ($null -eq $reqObj -or $reqObj -is [string] -or $reqObj -is [ValueType] -or $reqObj -is [Array]) {
+            throw 'RPC 请求负载必须是 JSON 对象。'
+        }
+        $reqId = if ($reqObj.PSObject.Properties['id'] -and $null -ne $reqObj.id) { [string]$reqObj.id } else { '' }
+        $method = if ($reqObj.PSObject.Properties['method'] -and $reqObj.method) { [string]$reqObj.method } else { '' }
         if (-not $method) {
             throw 'RPC 请求缺少 method 字段。'
         }
@@ -1507,7 +1662,7 @@ function Invoke-RelayHostRpc {
             ok     = $true
             result = $resObj
         })
-        return ($envelope | ConvertTo-Json -Depth 12 -Compress)
+        return (ConvertTo-JsonSafe -InputObject $envelope -Depth 32)
     } catch {
         $errEnvelope = [pscustomobject]([ordered]@{
             type  = 'rpc_response'
@@ -1515,7 +1670,7 @@ function Invoke-RelayHostRpc {
             ok    = $false
             error = [string]$_.Exception.Message
         })
-        return ($errEnvelope | ConvertTo-Json -Depth 6 -Compress)
+        return (ConvertTo-JsonSafe -InputObject $errEnvelope -Depth 32)
     }
 }
 
@@ -1583,11 +1738,22 @@ function Invoke-RelayHostGuardianTick {
     $disp = Get-FastConnectionDisplaySummary -Settings $settings -ForceProbe
     if ($enPlats -contains 'chatgpt') {
         $actChat = $profs.Profiles | Where-Object { $_.Platform -eq 'chatgpt' -and $_.IsActive } | Select-Object -First 1
+        $needsBridgeReconnect = ($disp.Running -and $disp.IsFault -and ($disp.Tunnel -like '*桥接异常*'))
         if ($disp.Running -and (-not $disp.IsFault)) {
             $script:GuardianOpenAiStrikes = 0
-        } elseif ($actChat -and $actChat.HasKey -and $actChat.TunnelId -and (-not $disp.Running) -and ($nowUtc -ge $script:GuardianOpenAiNextRetryUtc)) {
+        } elseif ($actChat -and $actChat.HasKey -and $actChat.TunnelId -and ((-not $disp.Running) -or $needsBridgeReconnect) -and ($nowUtc -ge $script:GuardianOpenAiNextRetryUtc)) {
             $okTun = $false
             try {
+                if ($needsBridgeReconnect) {
+                    Assert-ConnectionTunnelReadyToStart -Context $script:HostContext -Settings $settings -IgnoreOwnedTunnelPort
+                    [void](Stop-ConnectionTunnel $script:HostContext $settings)
+                    $hPortG = if ($settings.PSObject.Properties['health_port'] -and [int]$settings.health_port -gt 0) { [int]$settings.health_port } else { 8789 }
+                    $waitG = [DateTime]::UtcNow.AddMilliseconds(1200)
+                    while ([DateTime]::UtcNow -lt $waitG) {
+                        if ((@(Get-RelatedTunnelProcesses $script:HostContext $settings).Count -eq 0) -and (-not (Test-LocalTcpPortOpen -Port $hPortG))) { break }
+                        Start-Sleep -Milliseconds 60
+                    }
+                }
                 [void](Start-ConnectionTunnel $script:HostContext $settings)
                 $okTun = $true
             } catch { $okTun = $false }
@@ -1602,40 +1768,16 @@ function Invoke-RelayHostGuardianTick {
         }
     }
 
-    # 4. Unified Public Tunnel Pool guardian (non-blocking; ONLY auto-heal desired_running cloudflared items on process exit with 3-strike backoff)
+    # 4. One manager observes every desired public entry; per-item recovery remains independent.
+    $maintenance = Invoke-PublicTunnelMaintenance -Context $script:HostContext -Port $shieldPort -AllowRecovery $true
+    if ($maintenance.Changed) { $healedAny = $true }
     $pub = Get-PublicMcpTunnelState $script:HostContext
-    $pubPool = Get-PublicTunnelsPool -Context $script:HostContext -Settings $settings
+    $pubPool = Get-PublicTunnelsPool -Context $script:HostContext -Settings (Read-ConnectionSettings $script:HostContext)
     $pubItemsSigParts = New-Object 'System.Collections.Generic.List[string]'
     foreach ($pIt in @($pubPool.Items)) {
         if ($null -eq $pIt) { continue }
         $itRt = Get-PublicTunnelItemRuntimeState -Context $script:HostContext -Item $pIt
-        if ($pIt.DesiredRunning -and ($pIt.Mode -in @('quick', 'cloudflare_key')) -and ($pIt.Mode -ne 'cloudflare_key' -or [bool]$pIt.BaseUrl)) {
-            if ($itRt.Running -and $itRt.ProcessId -gt 0) {
-                $script:GuardianPublicItemStrikes[$pIt.Id] = 0
-                $script:GuardianPublicItemNextRetryUtc[$pIt.Id] = [DateTime]::MinValue
-            } else {
-                $curStrikes = if ($script:GuardianPublicItemStrikes.ContainsKey($pIt.Id)) { [int]$script:GuardianPublicItemStrikes[$pIt.Id] } else { 0 }
-                $nextRetry = if ($script:GuardianPublicItemNextRetryUtc.ContainsKey($pIt.Id)) { [DateTime]$script:GuardianPublicItemNextRetryUtc[$pIt.Id] } else { [DateTime]::MinValue }
-                if (($curStrikes -lt 3) -and ($nowUtc -ge $nextRetry)) {
-                    $okHeal = $false
-                    try {
-                        $healedRt = Start-PublicTunnelItem -Context $script:HostContext -TunnelId ([string]$pIt.Id) -Port $shieldPort -SkipDesiredStateUpdate
-                        $okHeal = [bool]($healedRt -and $healedRt.Running)
-                        if ($healedRt) { $itRt = $healedRt }
-                    } catch { $okHeal = $false }
-                    if ($okHeal) {
-                        $script:GuardianPublicItemStrikes[$pIt.Id] = 0
-                        $script:GuardianPublicItemNextRetryUtc[$pIt.Id] = [DateTime]::MinValue
-                        $healedAny = $true
-                    } else {
-                        $curStrikes++
-                        $script:GuardianPublicItemStrikes[$pIt.Id] = $curStrikes
-                        $script:GuardianPublicItemNextRetryUtc[$pIt.Id] = $nowUtc.AddSeconds((Get-GuardianBackoffSeconds $curStrikes))
-                    }
-                }
-            }
-        }
-        [void]$pubItemsSigParts.Add("$($pIt.Id):$($pIt.DesiredRunning):$($itRt.Running):$($itRt.Status):$($itRt.HealthPhase):$($itRt.EffectiveUrl):$($itRt.ProcessId)")
+        [void]$pubItemsSigParts.Add("$($pIt.Id):$($pIt.DesiredRunning):$($itRt.Running):$($itRt.Status):$($itRt.AccessState):$($itRt.EffectiveUrl):$($itRt.ProcessId):$($itRt.LastCheckedUtc):$($itRt.CheckSource):$($itRt.LocalProbeBlocked)")
     }
     $pubItemsSig = $pubItemsSigParts -join ';'
 
@@ -1658,5 +1800,5 @@ function Invoke-RelayHostGuardianTick {
 
 function Invoke-RelayHostGuardianTickJson {
     $res = Invoke-RelayHostGuardianTick
-    return ($res | ConvertTo-Json -Depth 12 -Compress)
+    return (ConvertTo-JsonSafe -InputObject $res -Depth 32)
 }

@@ -71,6 +71,19 @@ export interface PublicTunnelItem {
   ErrorReason: string;
   ProcessId: number;
   UsedByPlatforms: string[];
+  DesiredRunning?: boolean;
+  AutoRecover?: boolean;
+  MappingState?: 'open' | 'closed' | 'unknown';
+  AccessState?: 'verified' | 'unreachable' | 'pending';
+  Operation?: 'idle' | 'starting' | 'stopping' | 'checking';
+  OperationVersion?: number;
+  PendingClose?: boolean;
+  LastCheckedUtc?: string;
+  LastSuccessUtc?: string;
+  CheckSource?: string;
+  NextCheckUtc?: string;
+  CanStop?: boolean;
+  LocalProbeBlocked?: boolean;
 }
 
 export interface ConnectionDisplaySummary {
@@ -177,6 +190,8 @@ export type HostRpcMethod =
   | 'public_tunnel_disconnect'
   | 'public_tunnel_item_save'
   | 'public_tunnel_item_remove'
+  | 'public_tunnel_item_check'
+  | 'public_tunnel_item_set_auto_recover'
   | 'public_tunnel_item_connect'
   | 'public_tunnel_item_disconnect'
   | 'public_tunnel_item_get_secret'
@@ -201,6 +216,7 @@ export type HostRpcMethod =
   | 'window_minimize'
   | 'window_toggle_maximize'
   | 'window_close_to_tray'
+  | 'focus_window'
   | 'shutdown_all_services';
 
 export interface HostRpcRequest {
@@ -224,6 +240,7 @@ export type HostPushMessage =
   | { type: 'theme_changed'; themeMode: ThemeMode; systemTheme: EffectiveTheme; effectiveTheme: EffectiveTheme }
   | { type: 'infra_updated'; infra: HostInfraBundle; toast?: string }
   | { type: 'toast'; message: string; level?: 'info' | 'success' | 'warning' | 'error' }
+  | { type: 'oauth_pending_wake' }
   | { type: 'discard_unsaved_edits' };
 
 // ======================== :8766 STUDIO HUB SNAPSHOT & SSE ========================
@@ -390,9 +407,49 @@ export interface StudioWebBridgeSummary {
   AvailableModels?: Array<string | ModelCatalogItem>;
   available_models_by_provider: Record<string, Array<string | ModelCatalogItem>>;
   AvailableModelsByProvider?: Record<string, Array<string | ModelCatalogItem>>;
+  cached_models_by_provider?: Record<string, Array<string | ModelCatalogItem>>;
+  CachedModelsByProvider?: Record<string, Array<string | ModelCatalogItem>>;
   connected_providers: string[];
   desktop_app_online: boolean;
   DesktopAppOnline?: boolean;
+}
+
+export type OAuthPermissionLevel = 'read' | 'daily' | 'full';
+export type OAuthGrantLifetime = 'connection' | '1h' | '24h' | '7d' | 'long_term';
+
+export interface PendingOAuthRequest {
+  request_id: string;
+  client_id: string;
+  client_name: string;
+  platform: PlatformId | string;
+  resource: string;
+  requested_scope: string;
+  created_at: number;
+  expires_at: number;
+  status: string;
+}
+
+export interface OAuthGrantRecord {
+  grant_id: string;
+  client_id: string;
+  client_name: string;
+  platform: PlatformId | string;
+  permission: OAuthPermissionLevel | string;
+  lifetime: OAuthGrantLifetime | string;
+  approved_at: number;
+  expires_at: number;
+  status: string;
+  resource: string;
+  revocation_version?: number;
+  boundary?: string;
+  workspace_root?: string;
+}
+
+export interface OAuthDecisionResponse {
+  ok: boolean;
+  request_id: string;
+  status: string;
+  continue_url?: string;
 }
 
 export interface StudioSnapshot {

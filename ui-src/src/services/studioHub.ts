@@ -1,4 +1,9 @@
 import type {
+  OAuthDecisionResponse,
+  OAuthGrantLifetime,
+  OAuthGrantRecord,
+  OAuthPermissionLevel,
+  PendingOAuthRequest,
   SessionQueueSlice,
   StudioQueueDigest,
   StudioSessionCard,
@@ -42,6 +47,94 @@ export async function fetchSnapshot(
     throw new Error(`Snapshot HTTP ${resp.status}`);
   }
   return (await resp.json()) as StudioSnapshot;
+}
+
+export async function fetchOAuthPending(
+  baseUrl: string,
+  token: string,
+  signal?: AbortSignal
+): Promise<PendingOAuthRequest[]> {
+  const root = normalizeBaseUrl(baseUrl);
+  const resp = await fetch(`${root}/studio/oauth/pending`, {
+    method: 'GET',
+    headers: buildAuthHeaders(token, false),
+    cache: 'no-store',
+    signal,
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || data?.ok === false) {
+    throw new Error(data?.error || `查询待审批请求失败 (HTTP ${resp.status})`);
+  }
+  return Array.isArray(data?.requests) ? (data.requests as PendingOAuthRequest[]) : [];
+}
+
+export async function submitOAuthDecision(
+  baseUrl: string,
+  token: string,
+  params: {
+    requestId: string;
+    decision: 'allow' | 'deny';
+    permission?: OAuthPermissionLevel;
+    lifetime?: OAuthGrantLifetime;
+  }
+): Promise<OAuthDecisionResponse> {
+  const root = normalizeBaseUrl(baseUrl);
+  // RelayAuthorizationHTTP rejects null/undefined/nested objects; send only flat primitives.
+  const bodyObj: Record<string, string> = {
+    request_id: String(params.requestId || '').trim(),
+    decision: params.decision,
+  };
+  if (params.decision === 'allow') {
+    bodyObj.permission = params.permission || 'daily';
+    bodyObj.lifetime = params.lifetime || '24h';
+  }
+  const resp = await fetch(`${root}/studio/oauth/decision`, {
+    method: 'POST',
+    headers: buildAuthHeaders(token, true),
+    body: JSON.stringify(bodyObj),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || data?.ok === false) {
+    throw new Error(data?.error || `提交授权决定失败 (HTTP ${resp.status})`);
+  }
+  return data as OAuthDecisionResponse;
+}
+
+export async function fetchOAuthGrants(
+  baseUrl: string,
+  token: string,
+  signal?: AbortSignal
+): Promise<OAuthGrantRecord[]> {
+  const root = normalizeBaseUrl(baseUrl);
+  const resp = await fetch(`${root}/studio/oauth/grants`, {
+    method: 'GET',
+    headers: buildAuthHeaders(token, false),
+    cache: 'no-store',
+    signal,
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || data?.ok === false) {
+    throw new Error(data?.error || `查询已授权应用失败 (HTTP ${resp.status})`);
+  }
+  return Array.isArray(data?.grants) ? (data.grants as OAuthGrantRecord[]) : [];
+}
+
+export async function revokeOAuthGrant(
+  baseUrl: string,
+  token: string,
+  grantId: string
+): Promise<{ ok: boolean; grant_id: string; status: string }> {
+  const root = normalizeBaseUrl(baseUrl);
+  const resp = await fetch(`${root}/studio/oauth/revoke`, {
+    method: 'POST',
+    headers: buildAuthHeaders(token, true),
+    body: JSON.stringify({ grant_id: String(grantId || '').trim() }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || data?.ok === false) {
+    throw new Error(data?.error || `撤销授权失败 (HTTP ${resp.status})`);
+  }
+  return data as { ok: boolean; grant_id: string; status: string };
 }
 
 export async function postStudioAction<T = any>(

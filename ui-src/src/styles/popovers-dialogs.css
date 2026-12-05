@@ -1311,6 +1311,10 @@ dialog.studio-dialog.sz-handover {
   max-width: 470px;
 }
 
+dialog.studio-dialog.sz-oauth {
+  max-width: 495px;
+}
+
 dialog.studio-dialog::backdrop {
   background: var(--scrim);
   overflow: hidden;
@@ -1955,6 +1959,151 @@ dialog.studio-dialog[open]::backdrop {
 .ed-handover-btn.is-neutral:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+/* Ticket 10 OAuth Desktop Consent Dialog & Grant List */
+.oauth-consent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+}
+
+.oauth-consent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.oauth-plat-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--accent-bg);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+  flex-shrink: 0;
+}
+
+.oauth-plat-pill.is-compact {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.oauth-consent-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
+.oauth-fact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.oauth-fact-label {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.oauth-fact-value {
+  color: var(--text-primary);
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oauth-consent-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.oauth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.oauth-field-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.oauth-select {
+  width: 100%;
+  min-height: 32px;
+  font-size: 12px;
+}
+
+.oauth-advanced-fold {
+  margin-top: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
+.oauth-advanced-summary {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.oauth-advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.oauth-advanced-summary::before {
+  content: '▸ ';
+  display: inline-block;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+
+.oauth-advanced-fold[open] .oauth-advanced-summary::before {
+  content: '▾ ';
+}
+
+.oauth-advanced-fold[open] .oauth-field {
+  margin-top: 8px;
+}
+
+.gs-oauth-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-subtle);
+  background: var(--bg-subtle);
+  line-height: 1.5;
+}
+
+.gs-oauth-card {
+  gap: 5px;
+}
+
+.gs-oauth-footnote {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding-top: 2px;
 }
 
 /* ---------------- 6. Reduced Motion Accessibility Guard ---------------- */

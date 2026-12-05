@@ -1,6 +1,202 @@
 ﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
+. (Join-Path $PSScriptRoot 'RelayCompat.ps1')
+# N1 / A12: make sure TLS 1.2 is available to HttpWebRequest (no-op when the host uses SystemDefault).
+try { [void](Enable-Tls12) } catch { }
+
+# ---------------- PS 5.1 / 7 dual-engine helpers (module-local) ----------------
+
+function ConvertTo-InvariantDateTimeOffset {
+    # Engine-neutral date reader: accepts DateTimeOffset / DateTime (pwsh 7 ConvertFrom-Json output) / ISO string
+    # (5.1 output or ConvertFrom-JsonCompat). Zone-less values are treated as UTC. Returns $null when unparsable.
+    param([AllowNull()]$Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTimeOffset]) { return $Value.ToUniversalTime() }
+    if ($Value -is [DateTime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Local) { return ([DateTimeOffset]$Value).ToUniversalTime() }
+        return [DateTimeOffset]::new([DateTime]::SpecifyKind($Value, [DateTimeKind]::Utc), [TimeSpan]::Zero)
+    }
+    $s = ([string]$Value).Trim()
+    if (-not $s) { return $null }
+    $dto = [DateTimeOffset]::MinValue
+    $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+    if ([DateTimeOffset]::TryParse($s, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dto)) { return $dto }
+    return $null
+}
+
+function ConvertTo-IsoDateText {
+    # Engine-neutral "[string]$date": ISO strings pass through untouched; DateTime / DateTimeOffset become ISO-8601 UTC ('o').
+    param([AllowNull()]$Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [DateTimeOffset] -or $Value -is [DateTime]) {
+        $dto = ConvertTo-InvariantDateTimeOffset $Value
+        if ($null -ne $dto) { return $dto.UtcDateTime.ToString('o', [Globalization.CultureInfo]::InvariantCulture) }
+    }
+    return [string]$Value
+}
+
+function ConvertTo-StableJsonString {
+    # Deterministic JSON string literal (same bytes in 5.1 and 7: only quote, backslash and control chars are escaped).
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ($null -eq $Text) { $Text = '' }
+    $sb = New-Object System.Text.StringBuilder ($Text.Length + 2)
+    [void]$sb.Append([char]'"')
+    foreach ($ch in $Text.ToCharArray()) {
+        $code = [int]$ch
+        if ($ch -eq [char]'"') { [void]$sb.Append('\"') }
+        elseif ($ch -eq [char]'\') { [void]$sb.Append('\\') }
+        elseif ($code -eq 10) { [void]$sb.Append('\n') }
+        elseif ($code -eq 13) { [void]$sb.Append('\r') }
+        elseif ($code -eq 9) { [void]$sb.Append('\t') }
+        elseif ($code -lt 32) { [void]$sb.Append('\u').Append($code.ToString('x4', [Globalization.CultureInfo]::InvariantCulture)) }
+        else { [void]$sb.Append($ch) }
+    }
+    [void]$sb.Append([char]'"')
+    return $sb.ToString()
+}
+
+function ConvertTo-CanonicalSignatureText {
+    # A8: canonical, engine-independent text form of a settings tree (sorted keys, invariant numbers, ISO dates, explicit depth).
+    param([AllowNull()]$Value, [int]$Depth = 0)
+    if ($Depth -gt 32) { return '"<depth>"' }
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [string]) { return (ConvertTo-StableJsonString $Value) }
+    if ($Value -is [char]) { return (ConvertTo-StableJsonString ([string]$Value)) }
+    if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
+    if ($Value -is [DateTime] -or $Value -is [DateTimeOffset]) { return (ConvertTo-StableJsonString (ConvertTo-IsoDateText $Value)) }
+    if ($Value -is [enum]) { return (ConvertTo-StableJsonString ([string]$Value)) }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [int16] -or $Value -is [byte] -or $Value -is [sbyte] -or $Value -is [uint16] -or $Value -is [uint32] -or $Value -is [uint64]) {
+        return ([decimal]$Value).ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($Value -is [double] -or $Value -is [single] -or $Value -is [decimal]) {
+        # 5.1 (JavaScriptSerializer) yields decimal 5.0 where pwsh 7 yields double 5 -> normalise integral values first.
+        $d = [double]$Value
+        if (-not [double]::IsNaN($d) -and -not [double]::IsInfinity($d) -and [Math]::Floor($d) -eq $d -and [Math]::Abs($d) -lt 1e15) {
+            return ([long]$d).ToString([Globalization.CultureInfo]::InvariantCulture)
+        }
+        return $d.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $keys = [string[]]@(foreach ($k in $Value.Keys) { [string]$k })
+        [Array]::Sort($keys, [StringComparer]::Ordinal)
+        $parts = foreach ($k in $keys) { (ConvertTo-StableJsonString $k) + ':' + (ConvertTo-CanonicalSignatureText $Value[$k] ($Depth + 1)) }
+        return '{' + (@($parts) -join ',') + '}'
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $parts = foreach ($item in $Value) { ConvertTo-CanonicalSignatureText $item ($Depth + 1) }
+        return '[' + (@($parts) -join ',') + ']'
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $props = @($Value.PSObject.Properties | Where-Object { $_.MemberType -eq 'NoteProperty' -or $_.MemberType -eq 'Property' })
+        $names = [string[]]@(foreach ($p in $props) { [string]$p.Name })
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+        $parts = foreach ($n in $names) { (ConvertTo-StableJsonString $n) + ':' + (ConvertTo-CanonicalSignatureText $Value.PSObject.Properties[$n].Value ($Depth + 1)) }
+        return '{' + (@($parts) -join ',') + '}'
+    }
+    return (ConvertTo-StableJsonString ([string]$Value))
+}
+
+function Read-Utf8TailLines {
+    # A5: UTF-8 replacement for "Get-Content -Tail N" (never uses the ANSI code page). Opens with ReadWrite|Delete sharing
+    # because the writer (cmd redirection) may still hold the log open. Splits only on LF (0x0A never occurs inside a
+    # UTF-8 multi-byte sequence), strips CR, ignores the empty segment after a trailing newline.
+    param([Parameter(Mandatory = $true)][string]$Path, [int]$Count = 10)
+    $full = Resolve-FullPath $Path
+    if ($Count -le 0 -or -not [IO.File]::Exists($full)) { return @() }
+    $fs = [IO.File]::Open($full, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try {
+        $len = $fs.Length
+        if ($len -le 0) { return @() }
+        $chunk = 65536
+        $start = $len
+        $newlines = 0
+        $buf = New-Object byte[] $chunk
+        while ($start -gt 0 -and $newlines -le $Count) {
+            $readSize = [int][Math]::Min([long]$chunk, $start)
+            $start -= $readSize
+            [void]$fs.Seek($start, [IO.SeekOrigin]::Begin)
+            $got = 0
+            while ($got -lt $readSize) { $n = $fs.Read($buf, $got, $readSize - $got); if ($n -le 0) { break }; $got += $n }
+            for ($i = 0; $i -lt $got; $i++) { if ($buf[$i] -eq 10) { $newlines++ } }
+        }
+        $tailLen = [int]($len - $start)
+        $bytes = New-Object byte[] $tailLen
+        [void]$fs.Seek($start, [IO.SeekOrigin]::Begin)
+        $got = 0
+        while ($got -lt $tailLen) { $n = $fs.Read($bytes, $got, $tailLen - $got); if ($n -le 0) { break }; $got += $n }
+    } finally { $fs.Dispose() }
+    $offset = 0
+    if ($start -eq 0 -and $got -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $offset = 3 }
+    $text = (New-Object System.Text.UTF8Encoding($false)).GetString($bytes, $offset, $got - $offset)
+    $lines = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($seg in $text.Split([char]10)) { $lines.Add($seg.TrimEnd([char]13)) }
+    if ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq '') { $lines.RemoveAt($lines.Count - 1) }
+    # when we did not reach the file start, the first segment may be a partial line -> drop it if we have more than enough
+    if ($start -gt 0 -and $lines.Count -gt $Count) { $lines.RemoveAt(0) }
+    $skip = [Math]::Max(0, $lines.Count - $Count)
+    return ([string[]]@($lines.GetRange($skip, $lines.Count - $skip).ToArray()))
+}
+
+function Limit-Utf8LogFile {
+    # A5: UTF-8 log rotation/trimming without BOM or ANSI code page corruption.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [long]$MaxBytes = 2097152,
+        [int]$TailCount = 1000
+    )
+    $full = Resolve-FullPath $Path
+    if (-not [IO.File]::Exists($full)) { return $false }
+    $fi = [IO.FileInfo]::new($full)
+    if ($fi.Length -le $MaxBytes) { return $false }
+    $tailLines = @(Read-Utf8TailLines -Path $full -Count $TailCount)
+    [IO.File]::WriteAllLines($full, [string[]]$tailLines, (New-Object System.Text.UTF8Encoding($false)))
+    return $true
+}
+
+function Invoke-LocalHttpJson {
+    # A20: loopback HTTP call with explicit UTF-8 on both directions (request body bytes + response bytes decoded as UTF-8),
+    # independent of the server's charset header. Returns the parsed JSON (same shape Invoke-RestMethod produced) or $null
+    # on transport / non-2xx / parse failure (callers already treated every failure as $null).
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [string]$Method = 'GET',
+        [hashtable]$Headers = @{},
+        [string]$JsonBody = $null,
+        [int]$TimeoutMs = 2000
+    )
+    $resp = $null
+    try {
+        $req = [Net.HttpWebRequest]::Create($Uri)
+        $req.Method = $Method
+        $req.Proxy = $null
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.Accept = 'application/json'
+        foreach ($hk in @($Headers.Keys)) { $req.Headers[[string]$hk] = [string]$Headers[$hk] }
+        if ($null -ne $JsonBody -and $Method -ne 'GET') {
+            $bodyBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($JsonBody)
+            $req.ContentType = 'application/json; charset=utf-8'
+            $req.ContentLength = $bodyBytes.Length
+            $rs = $req.GetRequestStream()
+            try { $rs.Write($bodyBytes, 0, $bodyBytes.Length) } finally { $rs.Dispose() }
+        }
+        $resp = $req.GetResponse()
+        $code = [int]$resp.StatusCode
+        if ($code -lt 200 -or $code -ge 300) { return $null }
+        $ms = New-Object IO.MemoryStream
+        $st = $resp.GetResponseStream()
+        try { $st.CopyTo($ms) } finally { $st.Dispose() }
+        $text = (New-Object System.Text.UTF8Encoding($false)).GetString($ms.ToArray())
+        if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+        if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+        return (ConvertFrom-JsonCompat -Json $text)
+    } catch {
+        return $null
+    } finally {
+        if ($resp) { try { $resp.Dispose() } catch { } }
+    }
+}
 
 function New-ConnectionContext {
     param([string]$DataRoot = (Join-Path $PSScriptRoot 'data'), [string]$ReleaseRoot = (Split-Path $PSScriptRoot -Parent), [switch]$Isolated)
@@ -48,7 +244,7 @@ function Get-DefaultConnectionSettings {
     }
     $id = ''; $base = 'https://api.openai.com'
     if ($legProf -and (Test-Path -LiteralPath $legProf)) {
-        $text = [IO.File]::ReadAllText($legProf)
+        $text = Read-Utf8File -Path $legProf
         if ($text -match 'tunnel_id:\s*"?([^"\s]+)') { $id = $Matches[1] }
         if ($text -match 'base_url:\s*"?([^"\s]+)') { $base = $Matches[1] }
     }
@@ -84,8 +280,8 @@ function Read-ConnectionSettings {
         Join-Path $Context.DataRoot 'settings.json'
     } else { '' }
     if ($setPath -and (Test-Path -LiteralPath $setPath)) {
-        $saved = [IO.File]::ReadAllText($setPath) | ConvertFrom-Json
-        if ($saved.schema_version -ne 1) { throw '配置版本不兼容，请保留现有文件并查看使用说明。' }
+        $saved = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $setPath)
+        if (-not $saved -or -not $saved.PSObject.Properties['schema_version'] -or [int]$saved.schema_version -ne 1) { throw '配置版本不兼容，请保留现有文件并查看使用说明。' }
         foreach ($prop in $saved.PSObject.Properties) {
             if ($settings.PSObject.Properties.Name -contains $prop.Name) {
                 $settings.($prop.Name) = $prop.Value
@@ -112,29 +308,39 @@ function Test-SavedOpenAIKey {
 }
 
 function Protect-ConnectionSecret {
-    param([string]$Secret)
+    param([string]$Secret, [string]$Entropy = 'relaystudio.connection.v1')
     $bytes = [Text.Encoding]::UTF8.GetBytes($Secret)
+    $entropyBytes = [Text.Encoding]::UTF8.GetBytes($Entropy)
     try {
-        $cipher = [Security.Cryptography.ProtectedData]::Protect($bytes, [Text.Encoding]::UTF8.GetBytes('relaystudio.connection.v1'), [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $cipher = [Security.Cryptography.ProtectedData]::Protect($bytes, $entropyBytes, [Security.Cryptography.DataProtectionScope]::CurrentUser)
         return [Convert]::ToBase64String($cipher)
-    } finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+    } finally {
+        [Array]::Clear($bytes, 0, $bytes.Length)
+        [Array]::Clear($entropyBytes, 0, $entropyBytes.Length)
+    }
 }
 
 function Read-ConnectionSecret {
     param([string]$Path, [string]$Entropy = 'relaystudio.connection.v1')
-    $cipher = [Convert]::FromBase64String([IO.File]::ReadAllText($Path).Trim())
-    $plain = [Security.Cryptography.ProtectedData]::Unprotect($cipher, [Text.Encoding]::UTF8.GetBytes($Entropy), [Security.Cryptography.DataProtectionScope]::CurrentUser)
-    try { return [Text.Encoding]::UTF8.GetString($plain) } finally { [Array]::Clear($plain, 0, $plain.Length) }
+    $cipher = [Convert]::FromBase64String((Read-Utf8File -Path $Path).Trim())
+    $entropyBytes = [Text.Encoding]::UTF8.GetBytes($Entropy)
+    try {
+        $plain = [Security.Cryptography.ProtectedData]::Unprotect($cipher, $entropyBytes, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        try { return [Text.Encoding]::UTF8.GetString($plain) } finally { [Array]::Clear($plain, 0, $plain.Length) }
+    } finally {
+        [Array]::Clear($entropyBytes, 0, $entropyBytes.Length)
+    }
 }
 
 function Write-AtomicConnectionText {
     param([string]$Path, [string]$Text)
-    [IO.Directory]::CreateDirectory((Split-Path $Path -Parent)) | Out-Null
-    $temporary = $Path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    $fullPath = Resolve-FullPath $Path
+    [IO.Directory]::CreateDirectory((Split-Path $fullPath -Parent)) | Out-Null
+    $temporary = $fullPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     try {
-        [IO.File]::WriteAllText($temporary, $Text, (New-Object Text.UTF8Encoding($false)))
-        if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temporary, $Path, [System.Management.Automation.Language.NullString]::Value) }
-        else { [IO.File]::Move($temporary, $Path) }
+        Write-Utf8File -Path $temporary -Text $Text
+        if (Test-Path -LiteralPath $fullPath) { [IO.File]::Replace($temporary, $fullPath, [System.Management.Automation.Language.NullString]::Value) }
+        else { [IO.File]::Move($temporary, $fullPath) }
     } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
 }
 
@@ -160,7 +366,7 @@ function Save-ConnectionSettings {
     $mergedSettings = [ordered]@{}
     if ($Context.SettingsPath -and (Test-Path -LiteralPath $Context.SettingsPath)) {
         try {
-            $diskSaved = [IO.File]::ReadAllText($Context.SettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $diskSaved = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $Context.SettingsPath)
             if ($null -ne $diskSaved) {
                 foreach ($dp in $diskSaved.PSObject.Properties) {
                     $mergedSettings[$dp.Name] = $dp.Value
@@ -176,7 +382,7 @@ function Save-ConnectionSettings {
             $Settings | Add-Member -NotePropertyName $mk -NotePropertyValue $mergedSettings[$mk] -Force
         }
     }
-    $writes[$Context.SettingsPath] = ([pscustomobject]$mergedSettings) | ConvertTo-Json -Depth 6
+    $writes[$Context.SettingsPath] = ConvertTo-Json -InputObject ([pscustomobject]$mergedSettings) -Depth 32
     [IO.Directory]::CreateDirectory($Context.DataRoot) | Out-Null
     $lock = [IO.File]::Open((Join-Path $Context.DataRoot 'save.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     $before = @{}; $committed = New-Object 'System.Collections.Generic.List[string]'
@@ -200,11 +406,11 @@ function Get-OfficialCoreEndpoint {
     $manifestPath = if ($Settings -and $Settings.runtime_root) { Join-Path $Settings.runtime_root 'runtime.json' } else { '' }
     $standaloneBin = if ($Settings -and $Settings.runtime_root) { Join-Path $Settings.runtime_root 'bin\relaystudio-core.exe' } else { '' }
     if ($manifestPath -and (Test-Path -LiteralPath $manifestPath)) {
-        $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+        $manifest = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $manifestPath)
         if ($manifest.PSObject.Properties.Name -contains 'port' -and $manifest.port) { $port = [int]$manifest.port }
         $cpPath = Join-Path $Settings.runtime_root 'control-panel-settings.json'
         if (Test-Path -LiteralPath $cpPath) {
-            $cp = [IO.File]::ReadAllText($cpPath) | ConvertFrom-Json
+            $cp = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $cpPath)
             if ($cp.PSObject.Properties.Name -contains 'port' -and $cp.port) { $port = [int]$cp.port }
         }
     } elseif ($standaloneBin -and (Test-Path -LiteralPath $standaloneBin)) {
@@ -409,7 +615,7 @@ function Get-StudioHubBaseUrl {
         $setPath = if ($Context.PSObject.Properties['SettingsPath'] -and $Context.SettingsPath) { [string]$Context.SettingsPath } elseif ($Context.DataRoot) { Join-Path $Context.DataRoot 'settings.json' } else { '' }
         if ($setPath -and (Test-Path -LiteralPath $setPath)) {
             try {
-                $raw = [IO.File]::ReadAllText($setPath)
+                $raw = Read-Utf8File -Path $setPath
                 if ($raw -match '"shield_port"\s*:\s*(\d+)') {
                     $parsedPort = [int]$Matches[1]
                     if ($parsedPort -gt 0 -and $parsedPort -le 65535) { $port = $parsedPort }
@@ -421,13 +627,14 @@ function Get-StudioHubBaseUrl {
 }
 
 function Invoke-ConnectionProbe {
-    param([string]$Url, [string]$Authorization = '', [switch]$HeadersOnly)
+    param([string]$Url, [string]$Authorization = '', [switch]$HeadersOnly, [int]$TimeoutMs = 900)
     if (-not (Test-LocalUrlPortOpen $Url)) {
         return [pscustomobject]@{Status=0; Body=''}
     }
+    $effTimeout = if ($TimeoutMs -gt 0) { $TimeoutMs } else { 900 }
     $request = [Net.HttpWebRequest]::Create($Url)
     $request.Proxy = $null
-    $request.Timeout = 900; $request.ReadWriteTimeout = 900; $request.AllowAutoRedirect = $false
+    $request.Timeout = $effTimeout; $request.ReadWriteTimeout = $effTimeout; $request.AllowAutoRedirect = $false
     if ($Authorization) { $request.Headers['Authorization'] = $Authorization }
     $response = $null
     try {
@@ -435,7 +642,7 @@ function Invoke-ConnectionProbe {
         catch [Net.WebException] { if ($_.Exception.Response) { $response = $_.Exception.Response } else { return [pscustomobject]@{Status=0; Body=''} } }
         $body = ''
         if (-not $HeadersOnly) {
-            $reader = New-Object IO.StreamReader($response.GetResponseStream())
+            $reader = New-Object IO.StreamReader($response.GetResponseStream(), (New-Object System.Text.UTF8Encoding($false)))
             try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
         }
         return [pscustomobject]@{Status=[int]$response.StatusCode; Body=$body}
@@ -454,7 +661,7 @@ function Get-RelatedTunnelProcesses {
             $healthPort = if ($Settings -and ($Settings.PSObject.Properties['health_port']) -and [int]$Settings.health_port -gt 0) { [int]$Settings.health_port } else { 8789 }
             $readyProbe = Invoke-ConnectionProbe "http://127.0.0.1:$healthPort/readyz"
             if ($readyProbe.Status -eq 200) {
-                $st = try { [IO.File]::ReadAllText($Context.StatePath) | ConvertFrom-Json } catch { $null }
+                $st = try { ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $Context.StatePath) } catch { $null }
                 $wPid = if ($st -and $st.PSObject.Properties['wrapper_pid']) { [int]$st.wrapper_pid } else { 99999 }
                 return @([pscustomobject]@{Id=$wPid; Created=$null; Kind='Managed'; Path=$Settings.tunnel_client; CommandLine='--config'})
             }
@@ -470,7 +677,7 @@ function Get-RelatedTunnelProcesses {
     $legacyDir = Join-Path $Context.ReleaseRoot 'tunnel\profiles'
     $allowed = @($Settings.tunnel_client, (Join-Path $Context.ReleaseRoot 'tunnel\tunnel-client.exe'))
     if (Test-Path -LiteralPath $Context.StatePath) {
-        $state = [IO.File]::ReadAllText($Context.StatePath) | ConvertFrom-Json
+        $state = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $Context.StatePath)
         if ($state.PSObject.Properties.Name -contains 'client_path') { $allowed += $state.client_path }
     }
     $profilePattern = '(?:^|\s)--config\s+(?:"' + [regex]::Escape($Context.ProfilePath) + '"|' + [regex]::Escape($Context.ProfilePath) + ')(?:\s|$)'
@@ -508,7 +715,7 @@ function Get-EffectiveShieldPort {
     }
     if ($Context -and $Context.SettingsPath -and (Test-Path -LiteralPath $Context.SettingsPath)) {
         try {
-            $raw = [IO.File]::ReadAllText($Context.SettingsPath) | ConvertFrom-Json
+            $raw = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $Context.SettingsPath)
             if ($raw -and ($raw.PSObject.Properties.Name -contains 'shield_port') -and [int]$raw.shield_port -gt 0) {
                 $script:CachedShieldPort = [int]$raw.shield_port
                 return $script:CachedShieldPort
@@ -518,9 +725,227 @@ function Get-EffectiveShieldPort {
     return 8766
 }
 
+$script:ActivePrivateShieldMap = @{}
+
+function New-PrivateTransportToken {
+    $randBytes = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($randBytes)
+        $b64 = [Convert]::ToBase64String($randBytes).Replace('+', '-').Replace('/', '_').TrimEnd('=')
+        return ('rs_pt1_' + $b64)
+    } finally {
+        [Array]::Clear($randBytes, 0, $randBytes.Length)
+        try { $rng.Dispose() } catch {}
+    }
+}
+
+function Protect-PrivateTransportInMemory {
+    param([string]$Token)
+    if ([string]::IsNullOrWhiteSpace($Token)) { return '' }
+    return (Protect-ConnectionSecret -Secret $Token -Entropy 'relaystudio.private-transport.v1')
+}
+
+function Unprotect-PrivateTransportInMemory {
+    param([string]$ProtectedToken)
+    if ([string]::IsNullOrWhiteSpace($ProtectedToken)) { return '' }
+    $cipher = [Convert]::FromBase64String($ProtectedToken.Trim())
+    $entropyBytes = [Text.Encoding]::UTF8.GetBytes('relaystudio.private-transport.v1')
+    try {
+        $plain = [Security.Cryptography.ProtectedData]::Unprotect($cipher, $entropyBytes, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        try { return [Text.Encoding]::UTF8.GetString($plain) } finally { [Array]::Clear($plain, 0, $plain.Length) }
+    } finally {
+        [Array]::Clear($entropyBytes, 0, $entropyBytes.Length)
+    }
+}
+
+function Select-FreeLoopbackPort {
+    param([int[]]$ExcludePorts = @())
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        try {
+            $listener.Start()
+            $picked = [int]$listener.LocalEndpoint.Port
+        } finally {
+            try { $listener.Stop() } catch {}
+        }
+        if ($picked -gt 0 -and ($ExcludePorts -notcontains $picked)) {
+            return $picked
+        }
+    }
+    throw '无法分配可用的本地回环私有端口。'
+}
+
+function Invoke-PrivateTransportProbe {
+    param(
+        [Parameter(Mandatory = $true)][int]$PrivatePort,
+        [string]$Token = '',
+        [int]$TimeoutMs = 1500
+    )
+    $resp = $null
+    try {
+        $req = [Net.HttpWebRequest]::Create("http://127.0.0.1:$PrivatePort/mcp")
+        $req.Method = 'OPTIONS'
+        $req.Proxy = $null
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        if ($Token) {
+            $req.Headers['X-Relay-Private-Transport'] = $Token
+        }
+        $resp = $req.GetResponse()
+        return [int]$resp.StatusCode
+    } catch [Net.WebException] {
+        if ($_.Exception.Response) {
+            try { return [int]$_.Exception.Response.StatusCode } catch {}
+        }
+        return 0
+    } catch {
+        return 0
+    } finally {
+        if ($resp) { try { $resp.Dispose() } catch {} }
+    }
+}
+
+function Test-PrivateShieldEndpointReady {
+    param(
+        [Parameter(Mandatory = $true)][int]$PrivatePort,
+        [Parameter(Mandatory = $true)][string]$Token
+    )
+    if ($PrivatePort -le 0 -or [string]::IsNullOrWhiteSpace($Token)) { return $false }
+    $authStatus = Invoke-PrivateTransportProbe -PrivatePort $PrivatePort -Token $Token
+    if ($authStatus -ne 200 -and $authStatus -ne 204) { return $false }
+    $unauthStatus = Invoke-PrivateTransportProbe -PrivatePort $PrivatePort -Token ''
+    return ($unauthStatus -eq 401)
+}
+
+function Get-ProcessStartTicksSafe {
+    param([int]$ProcessId)
+    if ($ProcessId -le 0) { return 0L }
+    try {
+        $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        if ($proc -and $proc.StartTime) {
+            return [long]$proc.StartTime.ToUniversalTime().Ticks
+        }
+    } catch {}
+    return 0L
+}
+
+function Stop-OwnedProcessByTicks {
+    param(
+        [int]$ProcessId,
+        [long]$StartTicks
+    )
+    if ($ProcessId -le 0 -or $StartTicks -le 0) { return $false }
+    try {
+        $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        if (-not $proc) { return $false }
+        if ($proc.StartTime.ToUniversalTime().Ticks -ne $StartTicks) { return $false }
+        Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Resolve-ShieldRuntimePaths {
+    param($Context, $Settings = $null)
+    $dataRoot = if ($Context -and $Context.DataRoot) { Resolve-FullPath $Context.DataRoot } else { '' }
+    $tasksRoot = ''
+    if ($Context -and ($Context.PSObject.Properties.Name -contains 'TasksRoot') -and $Context.TasksRoot) {
+        $tasksRoot = Resolve-FullPath $Context.TasksRoot
+    } elseif ($Context -and (-not $Context.Isolated) -and $Settings -and ($Settings.PSObject.Properties.Name -contains 'runtime_root') -and $Settings.runtime_root) {
+        foreach ($cand in @(
+            (Join-Path $Settings.runtime_root 'engine-data\tasks'),
+            (Join-Path $Settings.runtime_root 'data\tasks'),
+            $(if ($PSScriptRoot) { Join-Path $PSScriptRoot 'engine-data\tasks' } else { '' })
+        )) {
+            if ($cand -and (Test-Path -LiteralPath $cand)) { $tasksRoot = Resolve-FullPath $cand; break }
+        }
+        if (-not $tasksRoot) {
+            $tasksRoot = Resolve-FullPath (Join-Path $Settings.runtime_root 'engine-data\tasks')
+        }
+    } elseif ($Context -and (-not $Context.Isolated) -and $PSScriptRoot) {
+        $tasksRoot = Resolve-FullPath (Join-Path $PSScriptRoot 'engine-data\tasks')
+    } elseif ($dataRoot) {
+        $tasksRoot = Resolve-FullPath (Join-Path $dataRoot 'tasks')
+    }
+
+    $activityFile = if ($dataRoot) { Resolve-FullPath (Join-Path (Join-Path $dataRoot 'logs') 'shield-activity.json') } else { '' }
+    $workspaceDir = ''
+    if ($Settings -and ($Settings.PSObject.Properties.Name -contains 'runtime_root') -and $Settings.runtime_root) {
+        $workspaceDir = Resolve-FullPath (Join-Path $Settings.runtime_root 'workspace')
+    } elseif ($Context -and $Context.ReleaseRoot) {
+        $workspaceDir = Resolve-FullPath (Join-Path $Context.ReleaseRoot 'workspace')
+    } elseif ($PSScriptRoot) {
+        $workspaceDir = Resolve-FullPath (Join-Path $PSScriptRoot 'workspace')
+    }
+
+    return [pscustomobject]@{
+        DataRoot     = $dataRoot
+        TasksRoot    = $tasksRoot
+        ActivityFile = $activityFile
+        WorkspaceDir = $workspaceDir
+    }
+}
+
+function Get-PrivateShieldRegistryKey {
+    param($Context)
+    if ($Context -and $Context.DataRoot) { return ([string](Resolve-FullPath $Context.DataRoot)).ToLowerInvariant() }
+    return '__default__'
+}
+
+function Assert-ConnectionTunnelReadyToStart {
+    param(
+        $Context,
+        $Settings = $null,
+        [switch]$IgnoreOwnedTunnelPort,
+        [switch]$SkipCoreProbe
+    )
+    if ($Context.Isolated) { throw '隔离检查禁止启动真实连接。' }
+    if (-not $Settings) { $Settings = Read-ConnectionSettings $Context }
+    [void](ConvertTo-TunnelId ([string]$Settings.tunnel_id))
+    if (-not $Settings.tunnel_client -or -not (Test-Path -LiteralPath $Settings.tunnel_client)) {
+        throw '找不到 OpenAI 连接程序。请检查高级设置中的程序位置。'
+    }
+    if (-not (Test-SavedOpenAIKey $Context)) {
+        throw '尚未保存 OpenAI API Key。'
+    }
+    if ($Settings.readonly_shield) {
+        if (-not $Context.ShieldScriptPath -or -not (Test-Path -LiteralPath $Context.ShieldScriptPath)) {
+            throw '找不到本地桥接内核脚本。'
+        }
+        [void](Resolve-PythonExePath -Settings $Settings)
+    }
+    $related = @(Get-RelatedTunnelProcesses $Context $Settings)
+    if (@($related | Where-Object Kind -eq 'Legacy').Count -gt 0) {
+        throw '旧脚本的隧道仍在运行，目标是 8787。请先点击“断开”，再连接到本地内核。'
+    }
+    $ownedPids = @($related | ForEach-Object { [int]$_.Id })
+    $portListeners = @(Get-NetTCPConnection -State Listen -LocalPort ([int]$Settings.health_port) -ErrorAction SilentlyContinue)
+    foreach ($conn in $portListeners) {
+        $pidVal = [int]$conn.OwningProcess
+        if (-not $IgnoreOwnedTunnelPort -or ($ownedPids -notcontains $pidVal)) {
+            throw "状态端口 $($Settings.health_port) 已被其他程序占用，请查看诊断。"
+        }
+    }
+    if (-not $SkipCoreProbe) {
+        $coreEndpoint = Get-OfficialCoreEndpoint $Settings
+        $health = Invoke-ConnectionProbe ($coreEndpoint -replace '/mcp$', '/healthz')
+        if ($health.Status -ne 200 -or $health.Body -notmatch '"ok"\s*:\s*true') {
+            [void](Start-OfficialCoreIfNeeded $Context $Settings)
+            $health = Invoke-ConnectionProbe ($coreEndpoint -replace '/mcp$', '/healthz')
+        }
+        if ($health.Status -ne 200 -or $health.Body -notmatch '"ok"\s*:\s*true') {
+            $diagTail = if ($script:LastCoreStartError) { "（底层日志：$($script:LastCoreStartError)）" } else { '' }
+            throw ('本地 RelayStudio 内核尚未准备好。请点击配置面板中的“重启内核”，再重新连接。' + $diagTail)
+        }
+    }
+}
+
 function Get-EffectiveTunnelEndpoint {
-    param($Settings, [string]$CoreEndpoint)
+    param($Settings, [string]$CoreEndpoint, [int]$PrivateShieldPort = 0)
     $useShield = ($Settings.PSObject.Properties.Name -contains 'readonly_shield') -and [bool]$Settings.readonly_shield
+    if ($useShield -and $PrivateShieldPort -gt 0) { return "http://127.0.0.1:$PrivateShieldPort/mcp" }
     $shieldPort = Get-EffectiveShieldPort -Settings $Settings
     if ($useShield) { return "http://127.0.0.1:$shieldPort/mcp" }
     return $CoreEndpoint
@@ -546,6 +971,12 @@ function Get-RelatedShieldProcesses {
 function Stop-ReadOnlyShield {
     param($Context, $Settings = $null)
     $count = 0
+    if ($Context) {
+        $regKey = Get-PrivateShieldRegistryKey $Context
+        if ($script:ActivePrivateShieldMap.ContainsKey($regKey)) {
+            [void]$script:ActivePrivateShieldMap.Remove($regKey)
+        }
+    }
     foreach ($proc in @(Get-RelatedShieldProcesses -Context $Context -Settings $Settings)) {
         $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.Id)" -ErrorAction SilentlyContinue
         if ($current -and $current.CreationDate -eq $proc.Created -and $current.CommandLine -eq $proc.CommandLine) {
@@ -573,7 +1004,7 @@ function Start-InteractiveHiddenCmd {
     $psi.FileName = 'cmd.exe'
     $psi.Arguments = $cmdArgs
     if ($WorkingDirectory -and (Test-Path -LiteralPath $WorkingDirectory)) {
-        $psi.WorkingDirectory = $WorkingDirectory
+        $psi.WorkingDirectory = Resolve-FullPath $WorkingDirectory
     }
     $psi.CreateNoWindow = $true
     $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
@@ -681,10 +1112,19 @@ function Get-PythonLauncherPath {
 }
 
 function Start-ReadOnlyShield {
-    param($Context, $Settings, [string]$CoreEndpoint, [switch]$ForceRestart)
+    param(
+        $Context,
+        $Settings,
+        [string]$CoreEndpoint,
+        [switch]$ForceRestart,
+        [switch]$RequirePrivateTransport
+    )
     if ($Context.Isolated) { throw '隔离检查禁止启动真实桥接内核。' }
     $shieldPort = Get-EffectiveShieldPort -Context $Context -Settings $Settings
     $shieldHealthUrl = "http://127.0.0.1:$shieldPort/shieldz"
+    $paths = Resolve-ShieldRuntimePaths -Context $Context -Settings $Settings
+    $regKey = Get-PrivateShieldRegistryKey $Context
+
     if (-not $ForceRestart) {
         $runawayThreadDetected = $false
         foreach ($sp in @(Get-RelatedShieldProcesses -Context $Context -Settings $Settings)) {
@@ -700,7 +1140,26 @@ function Start-ReadOnlyShield {
                 if ($existingProbe.Status -eq 200 -and $existingProbe.Body -match '"ok"\s*:\s*true') {
                     $upstreamMatches = (-not $CoreEndpoint) -or ($existingProbe.Body -match [regex]::Escape($CoreEndpoint))
                     if ($upstreamMatches) {
-                        return "http://127.0.0.1:$shieldPort/mcp"
+                        if (-not $RequirePrivateTransport) {
+                            return "http://127.0.0.1:$shieldPort/mcp"
+                        }
+                        $hasPrivate = ($existingProbe.Body -match '"private_transport"\s*:\s*true')
+                        if ($hasPrivate -and $script:ActivePrivateShieldMap.ContainsKey($regKey)) {
+                            $entry = $script:ActivePrivateShieldMap[$regKey]
+                            $liveTicks = if ($entry.ShieldPid -gt 0) { Get-ProcessStartTicksSafe -ProcessId ([int]$entry.ShieldPid) } else { 0L }
+                            if ($entry.PrivatePort -gt 0 -and $liveTicks -gt 0 -and $liveTicks -eq [long]$entry.ShieldStartTicks) {
+                                $reusedToken = ''
+                                try {
+                                    $reusedToken = Unprotect-PrivateTransportInMemory -ProtectedToken ([string]$entry.ProtectedToken)
+                                    if (Test-PrivateShieldEndpointReady -PrivatePort ([int]$entry.PrivatePort) -Token $reusedToken) {
+                                        return "http://127.0.0.1:$($entry.PrivatePort)/mcp"
+                                    }
+                                } catch {
+                                } finally {
+                                    $reusedToken = $null
+                                }
+                            }
+                        }
                     }
                     break
                 }
@@ -708,34 +1167,131 @@ function Start-ReadOnlyShield {
             }
         }
     }
+
     Stop-ReadOnlyShield -Context $Context -Settings $Settings | Out-Null
     if (Get-NetTCPConnection -State Listen -LocalPort $shieldPort -ErrorAction SilentlyContinue) {
         throw "本地桥接内核端口 $shieldPort 已被其他程序占用，请检查或关闭冲突进程。"
     }
+
     $pythonExe = Resolve-PythonExePath -Settings $Settings
-    $logs = Join-Path $Context.DataRoot 'logs'
+    $logs = Join-Path $paths.DataRoot 'logs'
+    [IO.Directory]::CreateDirectory($paths.DataRoot) | Out-Null
     [IO.Directory]::CreateDirectory($logs) | Out-Null
     $out = Join-Path $logs 'shield.out.log'; $err = Join-Path $logs 'shield.err.log'
-    $command = 'cmd.exe /d /s /c ""' + $pythonExe + '" "' + $Context.ShieldScriptPath + '" --listen-port ' + $shieldPort + ' --upstream-url "' + $CoreEndpoint + '" --profile-tag "' + $Context.ProfilePath + '" 1>"' + $out + '" 2>"' + $err + '""'
-    $result = Start-InteractiveHiddenCmd -CommandLine $command -WorkingDirectory (Split-Path $Context.ShieldScriptPath -Parent)
-    if ($result.ReturnValue -ne 0) { throw '无法启动本地桥接内核进程。' }
-    for ($i = 0; $i -lt 15; $i++) {
-        Start-Sleep -Milliseconds 150
-        $probe = Invoke-ConnectionProbe $shieldHealthUrl
-        if ($probe.Status -eq 200 -and $probe.Body -match '"ok"\s*:\s*true') { return "http://127.0.0.1:$shieldPort/mcp" }
+    foreach ($p in @($pythonExe, $Context.ShieldScriptPath, $CoreEndpoint, $Context.ProfilePath, $paths.DataRoot, $paths.TasksRoot, $paths.ActivityFile, $out, $err)) {
+        if ($p -and ($p -match '["%\r\n]')) {
+            throw '本地桥接内核启动路径包含不支持的字符。'
+        }
     }
-    Stop-ReadOnlyShield $Context | Out-Null
-    throw '本地桥接内核启动超时，请查看配置与诊断文件夹中的 shield.err.log。'
+
+    $privatePort = 0
+    $privateToken = ''
+    $startedPid = 0
+    $startedTicks = 0L
+    $shieldEnv = @{}
+    if ($paths.WorkspaceDir) { $shieldEnv['RELAYCORE_DEFAULT_DIR'] = $paths.WorkspaceDir }
+    if ($env:RELAYSTUDIO_LOCAL_TOKEN -and ([string]$env:RELAYSTUDIO_LOCAL_TOKEN).Trim()) {
+        $shieldEnv['RELAYSTUDIO_LOCAL_TOKEN'] = ([string]$env:RELAYSTUDIO_LOCAL_TOKEN).Trim()
+    }
+
+    try {
+        $argParts = @(
+            '"' + $pythonExe + '"',
+            '"' + $Context.ShieldScriptPath + '"',
+            '--listen-port', "$shieldPort",
+            '--upstream-url', ('"' + $CoreEndpoint + '"'),
+            '--profile-tag', ('"' + $Context.ProfilePath + '"'),
+            '--data-root', ('"' + $paths.DataRoot + '"'),
+            '--tasks-root', ('"' + $paths.TasksRoot + '"'),
+            '--activity-file', ('"' + $paths.ActivityFile + '"')
+        )
+        if ($RequirePrivateTransport) {
+            $excludedPorts = @($shieldPort, 8765, 8766)
+            if ($Settings -and ($Settings.PSObject.Properties.Name -contains 'health_port') -and [int]$Settings.health_port -gt 0) {
+                $excludedPorts += [int]$Settings.health_port
+            }
+            $privatePort = Select-FreeLoopbackPort -ExcludePorts $excludedPorts
+            $privateToken = New-PrivateTransportToken
+            $shieldEnv['RELAYSTUDIO_PRIVATE_MCP_TOKEN'] = $privateToken
+            $argParts += @('--private-listen-port', "$privatePort", '--private-token-env', 'RELAYSTUDIO_PRIVATE_MCP_TOKEN')
+        } else {
+            $shieldEnv['RELAYSTUDIO_PRIVATE_MCP_TOKEN'] = ''
+        }
+
+        $command = 'cmd.exe /d /s /c "' + ($argParts -join ' ') + ' 1>"' + $out + '" 2>"' + $err + '""'
+        $result = Start-InteractiveHiddenCmd -CommandLine $command -WorkingDirectory (Split-Path $Context.ShieldScriptPath -Parent) -EnvironmentOverrides $shieldEnv
+        if ($result.ReturnValue -ne 0) { throw '无法启动本地桥接内核进程。' }
+
+        for ($i = 0; $i -lt 25; $i++) {
+            Start-Sleep -Milliseconds 150
+            $probe = Invoke-ConnectionProbe $shieldHealthUrl
+            if ($probe.Status -ne 200 -or $probe.Body -notmatch '"ok"\s*:\s*true') { continue }
+
+            $relatedIds = @(Get-RelatedShieldProcesses -Context $Context -Settings $Settings | ForEach-Object { [int]$_.Id })
+            $pubPid = 0
+            $pubConn = @(Get-NetTCPConnection -State Listen -LocalPort $shieldPort -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($pubConn.Count -gt 0) { $pubPid = [int]$pubConn[0].OwningProcess }
+
+            if (-not $RequirePrivateTransport) {
+                return "http://127.0.0.1:$shieldPort/mcp"
+            }
+
+            if ($probe.Body -notmatch '"private_transport"\s*:\s*true') { continue }
+            $privConn = @(Get-NetTCPConnection -State Listen -LocalPort $privatePort -ErrorAction SilentlyContinue | Select-Object -First 1)
+            $privPid = if ($privConn.Count -gt 0) { [int]$privConn[0].OwningProcess } else { 0 }
+            if ($pubPid -le 0 -or $privPid -ne $pubPid -or ($relatedIds -notcontains $pubPid)) { continue }
+
+            $candidateTicks = Get-ProcessStartTicksSafe -ProcessId $pubPid
+            if ($candidateTicks -le 0) { continue }
+            $startedPid = $pubPid
+            $startedTicks = $candidateTicks
+
+            if (-not (Test-PrivateShieldEndpointReady -PrivatePort $privatePort -Token $privateToken)) {
+                throw '本地桥接内核私有传输鉴权校验失败。'
+            }
+
+            $script:ActivePrivateShieldMap[$regKey] = [pscustomobject]@{
+                PrivatePort      = [int]$privatePort
+                ShieldPid        = [int]$startedPid
+                ShieldStartTicks = [long]$startedTicks
+                ProtectedToken   = (Protect-PrivateTransportInMemory -Token $privateToken)
+            }
+            return "http://127.0.0.1:$privatePort/mcp"
+        }
+
+        if ($startedPid -gt 0 -and $startedTicks -gt 0) {
+            [void](Stop-OwnedProcessByTicks -ProcessId $startedPid -StartTicks $startedTicks)
+        }
+        Stop-ReadOnlyShield $Context $Settings | Out-Null
+        if ($RequirePrivateTransport) {
+            throw '本地桥接内核私有通道启动超时，请查看配置与诊断文件夹中的 shield.err.log。'
+        }
+        throw '本地桥接内核启动超时，请查看配置与诊断文件夹中的 shield.err.log。'
+    } catch {
+        if ($startedPid -gt 0 -and $startedTicks -gt 0) {
+            [void](Stop-OwnedProcessByTicks -ProcessId $startedPid -StartTicks $startedTicks)
+        }
+        Stop-ReadOnlyShield $Context $Settings | Out-Null
+        throw
+    } finally {
+        $privateToken = $null
+        if ($shieldEnv) {
+            $shieldEnv['RELAYSTUDIO_PRIVATE_MCP_TOKEN'] = $null
+            $shieldEnv['RELAYSTUDIO_LOCAL_TOKEN'] = $null
+        }
+        $shieldEnv = $null
+    }
 }
 
 function Get-ConnectionSignature {
     param($Settings, [string]$Endpoint)
+    $canonical = (ConvertTo-CanonicalSignatureText -Value $Settings) + '|' + [string]$Endpoint
     $sha = [Security.Cryptography.SHA256]::Create()
-    try { return [Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($Settings | ConvertTo-Json -Compress) + $Endpoint))) }
+    try { return [Convert]::ToBase64String($sha.ComputeHash((New-Object System.Text.UTF8Encoding($false)).GetBytes($canonical))) }
     finally { $sha.Dispose() }
 }
 
-function ConvertTo-YamlQuoted { param([string]$Text); return ($Text | ConvertTo-Json -Compress) }
+function ConvertTo-YamlQuoted { param([string]$Text); return (ConvertTo-StableJsonString $Text) }
 
 function New-TunnelProfileText {
     param($Settings, [string]$Endpoint)
@@ -813,7 +1369,7 @@ function Resolve-SafeAcpCoreConfig {
         $acpDef = [string]$acpList[0].id
     }
     $clampedAcpLim = [Math]::Min(8, [Math]::Max(1, [int]$(if ($acpLim -gt 0) { $acpLim } else { 1 })))
-    $acpProfilesJson = if ($acpList.Count -gt 0) { ConvertTo-Json -InputObject @($acpList) -Depth 4 -Compress } else { '[]' }
+    $acpProfilesJson = if ($acpList.Count -gt 0) { ConvertTo-Json -InputObject @($acpList) -Depth 32 -Compress } else { '[]' }
     if ($acpList.Count -eq 1 -and -not $acpProfilesJson.StartsWith('[')) {
         $acpProfilesJson = '[' + $acpProfilesJson + ']'
     }
@@ -860,19 +1416,6 @@ function Start-OfficialCoreIfNeeded {
             [IO.Directory]::CreateDirectory($wsDir) | Out-Null
             [IO.Directory]::CreateDirectory($logsDir) | Out-Null
             $port = if ($Settings.PSObject.Properties['core_port'] -and [int]$Settings.core_port -gt 0) { [int]$Settings.core_port } else { 8765 }
-            $skillsDir = Join-Path $engineHome 'skills'
-            if ($Settings.PSObject.Properties['skills_junction_target'] -and $Settings.skills_junction_target) {
-                $junctionTarget = [string]$Settings.skills_junction_target
-                if ((Test-Path -LiteralPath $junctionTarget) -and -not (Test-Path -LiteralPath $skillsDir)) {
-                    try { New-Item -ItemType Junction -Path $skillsDir -Target $junctionTarget -ErrorAction SilentlyContinue | Out-Null } catch {}
-                }
-            } else {
-                $builtinSkillsDir = Join-Path $rootDir 'builtin-skills\skills'
-                if ((Test-Path -LiteralPath $builtinSkillsDir) -and (-not (Test-Path -LiteralPath $skillsDir) -or @(Get-ChildItem -LiteralPath $skillsDir -Directory -ErrorAction SilentlyContinue).Count -eq 0)) {
-                    [IO.Directory]::CreateDirectory($skillsDir) | Out-Null
-                    Copy-Item -Path (Join-Path $builtinSkillsDir '*') -Destination $skillsDir -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            }
             $agentsMdPath = Join-Path $engineHome 'AGENTS.md'
             if ($Settings.PSObject.Properties['agents_md_target'] -and $Settings.agents_md_target) {
                 $agentsTarget = [string]$Settings.agents_md_target
@@ -906,6 +1449,11 @@ function Start-OfficialCoreIfNeeded {
             $environment = [Environment]::GetEnvironmentVariables()
             $environment['GODEBUG'] = 'winsymlink=0'
             $environment['RELAYCORE_HOME'] = $engineHome
+            # Pass the optional source through untouched, including when it is offline.
+            # An empty override removes an inherited value in Start-InteractiveHiddenCmd.
+            $environment['RELAYCORE_EXTERNAL_SKILLS_DIR'] = if ($Settings.PSObject.Properties['skills_junction_target']) {
+                [string]$Settings.skills_junction_target
+            } else { '' }
             $environment['RELAYCORE_DEFAULT_DIR'] = $wsDir
             $environment['RELAYCORE_PORT'] = "$port"
             $environment['RELAYCORE_MCP_APPS_MODE'] = 'off'
@@ -935,7 +1483,7 @@ function Start-OfficialCoreIfNeeded {
         $errLogPath = Join-Path (Join-Path $Context.DataRoot 'logs') 'core.err.log'
         if (Test-Path -LiteralPath $errLogPath) {
             try {
-                $errTail = @(Get-Content -LiteralPath $errLogPath -Tail 8 -ErrorAction SilentlyContinue | Where-Object { $_ -and $_.Trim() })
+                $errTail = @(Read-Utf8TailLines -Path $errLogPath -Count 8 | Where-Object { $_ -and $_.Trim() })
                 if ($errTail.Count -gt 0) {
                     $script:LastCoreStartError = ($errTail -join ' | ')
                 }
@@ -982,65 +1530,109 @@ function Start-ConnectionTunnel {
     $Settings = Read-ConnectionSettings $Context
     $coreEndpoint = Get-OfficialCoreEndpoint $Settings
     $tunnelEndpoint = Get-EffectiveTunnelEndpoint $Settings $coreEndpoint
-    $health = Invoke-ConnectionProbe ($coreEndpoint -replace '/mcp$', '/healthz')
-    if ($health.Status -ne 200 -or $health.Body -notmatch '"ok"\s*:\s*true') {
-        [void](Start-OfficialCoreIfNeeded $Context $Settings)
-        $health = Invoke-ConnectionProbe ($coreEndpoint -replace '/mcp$', '/healthz')
-    }
-    if ($health.Status -ne 200 -or $health.Body -notmatch '"ok"\s*:\s*true') {
-        $diagTail = if ($script:LastCoreStartError) { "（底层日志：$($script:LastCoreStartError)）" } else { '' }
-        throw ('本地 RelayStudio 内核尚未准备好。请点击配置面板中的“重启内核”，再重新连接。' + $diagTail)
-    }
     $related = @(Get-RelatedTunnelProcesses $Context $Settings)
     if (@($related | Where-Object Kind -eq 'Legacy').Count) { throw '旧脚本的隧道仍在运行，目标是 8787。请先点击“断开”，再连接到本地内核。' }
     if ($related.Count) {
         if (Test-Path -LiteralPath $Context.StatePath) {
-            $state = [IO.File]::ReadAllText($Context.StatePath) | ConvertFrom-Json
-            if ($state.signature -eq (Get-ConnectionSignature $Settings $tunnelEndpoint)) { return '已有连接正在运行，没有重新启动。' }
+            $state = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $Context.StatePath)
+            $existingPrivatePort = if ($state -and ($state.PSObject.Properties.Name -contains 'private_shield_port')) { [int]$state.private_shield_port } else { 0 }
+            $existingShieldPid = if ($state -and ($state.PSObject.Properties.Name -contains 'shield_pid')) { [int]$state.shield_pid } else { 0 }
+            $existingShieldTicks = if ($state -and ($state.PSObject.Properties.Name -contains 'shield_start_ticks')) { [long]$state.shield_start_ticks } else { 0L }
+            $checkEndpoint = Get-EffectiveTunnelEndpoint $Settings $coreEndpoint -PrivateShieldPort $existingPrivatePort
+            $shieldStillValid = $true
+            if ($Settings.readonly_shield) {
+                $shieldStillValid = ($existingPrivatePort -gt 0) -and (Test-LocalTcpPortOpen -Port $existingPrivatePort)
+                if ($shieldStillValid -and $existingShieldPid -gt 0 -and $existingShieldTicks -gt 0) {
+                    $shieldStillValid = ((Get-ProcessStartTicksSafe -ProcessId $existingShieldPid) -eq $existingShieldTicks)
+                }
+            }
+            if ($shieldStillValid -and $state.signature -eq (Get-ConnectionSignature $Settings $checkEndpoint)) { return '已有连接正在运行，没有重新启动。' }
         }
         throw '连接配置已改变。请先断开，再按新配置连接。'
     }
-    if (-not (Test-Path -LiteralPath $Settings.tunnel_client)) { throw '找不到 OpenAI 连接程序。请检查高级设置中的程序位置。' }
-    if (Get-NetTCPConnection -State Listen -LocalPort $Settings.health_port -ErrorAction SilentlyContinue) { throw "状态端口 $($Settings.health_port) 已被其他程序占用，请查看诊断。" }
+    Assert-ConnectionTunnelReadyToStart -Context $Context -Settings $Settings
     $auth = ''
     if (Test-Path -LiteralPath $Context.TokenPath) { $auth = 'Bearer ' + (Read-ConnectionSecret $Context.TokenPath) }
     $mcp = Invoke-ConnectionProbe $coreEndpoint $auth -HeadersOnly
     if ($mcp.Status -eq 401 -or $mcp.Status -eq 403) { throw '本地内核需要有效的访问令牌。请在“高级设置 → RelayStudio 访问令牌”中检查或清空，保存后再连接。' }
     $key = if (Test-Path -LiteralPath $Context.KeyPath) { Read-ConnectionSecret $Context.KeyPath }
         else { throw '尚未保存 OpenAI API Key。' }
-    if ($Settings.readonly_shield) {
-        $tunnelEndpoint = Start-ReadOnlyShield $Context $Settings $coreEndpoint
-    } else {
-        Stop-ReadOnlyShield $Context | Out-Null
-    }
-    $logs = Join-Path $Context.DataRoot 'logs'
-    [IO.Directory]::CreateDirectory($logs) | Out-Null
-    Write-AtomicConnectionText $Context.ProfilePath (New-TunnelProfileText $Settings $tunnelEndpoint)
-    $out = Join-Path $logs 'tunnel.out.log'; $err = Join-Path $logs 'tunnel.err.log'
+    $privToken = ''
+    $privPort = 0
+    $shieldPid = 0
+    $shieldTicks = 0L
+    $environment = $null
     try {
-        Get-ChildItem -Path $logs -Filter 'tunnel.out.log.*.tmp' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-        if ((Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 2097152) {
-            $tailLines = @(Get-Content -LiteralPath $out -Tail 1000 -ErrorAction SilentlyContinue)
-            [IO.File]::WriteAllLines($out, $tailLines, (New-Object System.Text.UTF8Encoding($false)))
+        if ($Settings.readonly_shield) {
+            $tunnelEndpoint = Start-ReadOnlyShield $Context $Settings $coreEndpoint -RequirePrivateTransport
+            $regKey = Get-PrivateShieldRegistryKey $Context
+            if (-not $script:ActivePrivateShieldMap.ContainsKey($regKey)) {
+                throw '本地桥接内核私有通道状态缺失，无法建立加密认证连接。'
+            }
+            $privMeta = $script:ActivePrivateShieldMap[$regKey]
+            $privPort = [int]$privMeta.PrivatePort
+            $shieldPid = [int]$privMeta.ShieldPid
+            $shieldTicks = [long]$privMeta.ShieldStartTicks
+            $privToken = Unprotect-PrivateTransportInMemory -ProtectedToken ([string]$privMeta.ProtectedToken)
+            if ($privPort -le 0 -or [string]::IsNullOrWhiteSpace($privToken)) {
+                throw '本地桥接内核私有传输凭据无效，无法建立连接。'
+            }
+        } else {
+            Stop-ReadOnlyShield $Context $Settings | Out-Null
+            $tunnelEndpoint = $coreEndpoint
         }
-    } catch {}
-    foreach ($path in @($Settings.tunnel_client, $Context.ProfilePath, $out, $err)) {
-        if ($path -match '["%\r\n]') { throw '程序或配置路径包含不支持的字符。请选择不含双引号或百分号的路径。' }
-    }
-    $args = 'run --config "' + $Context.ProfilePath + '"'
-    if ($auth) { $args += ' --mcp.extra-headers "Authorization: env:RELAY_AUTHORIZATION" --mcp.discovery-extra-headers "Authorization: env:RELAY_AUTHORIZATION"' }
-    $command = 'cmd.exe /d /s /c ""' + $Settings.tunnel_client + '" ' + $args + ' 1>>"' + $out + '" 2>>"' + $err + '""'
-    try {
+        $logs = Join-Path $Context.DataRoot 'logs'
+        [IO.Directory]::CreateDirectory($logs) | Out-Null
+        Write-AtomicConnectionText $Context.ProfilePath (New-TunnelProfileText $Settings $tunnelEndpoint)
+        $out = Join-Path $logs 'tunnel.out.log'; $err = Join-Path $logs 'tunnel.err.log'
+        try {
+            Get-ChildItem -Path $logs -Filter 'tunnel.out.log.*.tmp' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            [void](Limit-Utf8LogFile -Path $out -MaxBytes 2097152 -TailCount 1000)
+        } catch {}
+        foreach ($path in @($Settings.tunnel_client, $Context.ProfilePath, $out, $err)) {
+            if ($path -match '["%\r\n]') { throw '程序或配置路径包含不支持的字符。请选择不含双引号或百分号的路径。' }
+        }
+        $tunnelCliArgs = 'run --config "' + $Context.ProfilePath + '"'
+        if ($privToken) {
+            $tunnelCliArgs += ' --mcp.extra-headers "X-Relay-Private-Transport: env:RELAYSTUDIO_PRIVATE_MCP_TOKEN" --mcp.discovery-extra-headers "X-Relay-Private-Transport: env:RELAYSTUDIO_PRIVATE_MCP_TOKEN"'
+        }
+        if ($auth) { $tunnelCliArgs += ' --mcp.extra-headers "Authorization: env:RELAY_AUTHORIZATION" --mcp.discovery-extra-headers "Authorization: env:RELAY_AUTHORIZATION"' }
+        $command = 'cmd.exe /d /s /c ""' + $Settings.tunnel_client + '" ' + $tunnelCliArgs + ' 1>>"' + $out + '" 2>>"' + $err + '""'
         $proxyResolution = Resolve-EffectiveOutboundProxyEnv -Context $Context -Settings $Settings
         $environment = $proxyResolution.Environment
         $environment['CONTROL_PLANE_API_KEY'] = $key
         $environment['CONTROL_PLANE_TUNNEL_ID'] = $Settings.tunnel_id
         if ($auth) { $environment['RELAY_AUTHORIZATION'] = $auth }
+        if ($privToken) { $environment['RELAYSTUDIO_PRIVATE_MCP_TOKEN'] = $privToken } else { $environment['RELAYSTUDIO_PRIVATE_MCP_TOKEN'] = '' }
         $list = @($environment.Keys | ForEach-Object { "$_=$($environment[$_])" })
         $result = Start-InteractiveHiddenCmd -CommandLine $command -WorkingDirectory (Split-Path $Settings.tunnel_client -Parent) -EnvironmentOverrides $environment
         if ($result.ReturnValue -ne 0) { throw '无法启动连接程序，请检查 Windows 的进程启动权限。' }
-        Write-AtomicConnectionText $Context.StatePath ([pscustomobject]@{signature=(Get-ConnectionSignature $Settings $tunnelEndpoint); tunnel_id=[string]$Settings.tunnel_id; endpoint=$tunnelEndpoint; core_endpoint=$coreEndpoint; readonly_shield=[bool]$Settings.readonly_shield; client_path=$Settings.tunnel_client; wrapper_pid=$result.ProcessId; started_at=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json)
-    } finally { $key=$null; $auth=$null; $environment=$null; $list=$null; $startup=$null }
+        Write-AtomicConnectionText $Context.StatePath (ConvertTo-Json -InputObject ([pscustomobject]@{
+            signature=(Get-ConnectionSignature $Settings $tunnelEndpoint)
+            tunnel_id=[string]$Settings.tunnel_id
+            endpoint=$tunnelEndpoint
+            core_endpoint=$coreEndpoint
+            readonly_shield=[bool]$Settings.readonly_shield
+            private_shield_port=[int]$privPort
+            shield_pid=[int]$shieldPid
+            shield_start_ticks=[long]$shieldTicks
+            client_path=$Settings.tunnel_client
+            wrapper_pid=$result.ProcessId
+            started_at=[DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+        }) -Depth 32)
+    } finally {
+        $key = $null
+        $auth = $null
+        $privToken = $null
+        if ($environment) {
+            $environment['CONTROL_PLANE_API_KEY'] = $null
+            $environment['RELAY_AUTHORIZATION'] = $null
+            $environment['RELAYSTUDIO_PRIVATE_MCP_TOKEN'] = $null
+        }
+        $environment = $null
+        $list = $null
+        $startup = $null
+    }
     Reset-ConnectionInfraCache
     return '连接程序已启动，正在检查隧道就绪状态。'
 }
@@ -1231,7 +1823,7 @@ function Get-ConnectionProfiles {
     $hadLegacyStoreEntries = $false
     if (Test-Path -LiteralPath $storePath) {
         try {
-            $storeObj = [IO.File]::ReadAllText($storePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $storeObj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $storePath)
             if ($null -ne $storeObj -and ($storeObj.PSObject.Properties.Name -contains 'profiles')) {
                 $hasExplicitProfilesStore = $true
             }
@@ -1433,13 +2025,13 @@ function Write-ConnectionProfilesStorePayload {
             }
         }
     }
-    $storePayload = [pscustomobject]@{
+    $storePayload = ConvertTo-Json -InputObject ([pscustomobject]@{
         schema_version = 1
         active_profile_id = $ActiveProfileId
         enabled_platforms = @($normEnabled.ToArray())
         active_profile_by_platform = $normActiveByPlat
         profiles = @($SerializedProfiles)
-    } | ConvertTo-Json -Depth 6
+    }) -Depth 32
     Write-AtomicConnectionText $storePath $storePayload
     if ($script:ConnectionProfilesCache) { $script:ConnectionProfilesCache.Clear() }
 }
@@ -1683,6 +2275,7 @@ function Select-ConnectionProfile {
     Reset-ConnectionInfraCache
     $reconnectMsg = "已切换至「$($target.Name)」配置。"
     if ($AutoReconnect -and -not $Context.Isolated) {
+        Assert-ConnectionTunnelReadyToStart -Context $Context -Settings $newSettings -IgnoreOwnedTunnelPort
         Stop-ConnectionTunnel $Context $newSettings | Out-Null
         $startMsg = Start-ConnectionTunnel $Context $newSettings
         $reconnectMsg = "已自动切换至「$($target.Name)」并重新建立隧道连接（$startMsg）"
@@ -1887,7 +2480,7 @@ function Get-StudioHubAuthHeaders {
     if (-not $tok -and $Context -and $Context.PSObject.Properties['DataRoot'] -and $Context.DataRoot) {
         $tokFile = Join-Path $Context.DataRoot 'studio-local.token'
         if (Test-Path -LiteralPath $tokFile) {
-            try { $tok = ([IO.File]::ReadAllText($tokFile, [Text.Encoding]::UTF8)).Trim() } catch { $tok = '' }
+            try { $tok = (Read-Utf8File -Path $tokFile).Trim() } catch { $tok = '' }
         }
     }
     if ($tok) { return @{ 'X-Studio-Token' = $tok } }
@@ -1906,10 +2499,8 @@ function Invoke-StudioHubSnapshot {
         "$baseUri/studio/snapshot"
     }
     $hdrs = Get-StudioHubAuthHeaders $Context
-    try {
-        $resp = Invoke-RestMethod -Uri $snapUri -Method Get -Headers $hdrs -TimeoutSec 2 -ErrorAction Stop
-        if ($resp -and $resp.ok) { return $resp }
-    } catch { }
+    $resp = Invoke-LocalHttpJson -Uri $snapUri -Method 'GET' -Headers $hdrs -TimeoutMs 2000
+    if ($resp -and $resp.PSObject.Properties['ok'] -and $resp.ok) { return $resp }
     return $null
 }
 
@@ -1925,10 +2516,8 @@ function Invoke-StudioHubQueueDigest {
         "$baseUri/studio/queue-digest"
     }
     $hdrs = Get-StudioHubAuthHeaders $Context
-    try {
-        $resp = Invoke-RestMethod -Uri $digestUri -Method Get -Headers $hdrs -TimeoutSec 1 -ErrorAction Stop
-        if ($resp -and $resp.ok) { return $resp }
-    } catch { }
+    $resp = Invoke-LocalHttpJson -Uri $digestUri -Method 'GET' -Headers $hdrs -TimeoutMs 1000
+    if ($resp -and $resp.PSObject.Properties['ok'] -and $resp.ok) { return $resp }
     return $null
 }
 
@@ -1940,10 +2529,9 @@ function Invoke-StudioHubAction {
     if (-not (Test-LocalUrlPortOpen $baseUri)) { return $null }
     $hdrs = Get-StudioHubAuthHeaders $Context
     try {
-        $json = $Payload | ConvertTo-Json -Depth 6 -Compress
-        $bytes = [Text.Encoding]::UTF8.GetBytes($json)
-        $resp = Invoke-RestMethod -Uri "$baseUri/studio/action" -Method Post -Headers $hdrs -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 3 -ErrorAction Stop
-        if ($resp -and $resp.ok) { return $resp }
+        $json = ConvertTo-JsonSafe -InputObject $Payload -Depth 32
+        $resp = Invoke-LocalHttpJson -Uri "$baseUri/studio/action" -Method 'POST' -Headers $hdrs -JsonBody $json -TimeoutMs 3000
+        if ($resp -and $resp.PSObject.Properties['ok'] -and $resp.ok) { return $resp }
     } catch { }
     return $null
 }
@@ -1961,7 +2549,7 @@ function Get-LocalTaskRegistry {
     $path = Get-TaskRegistryPath $Context
     if ($path -and (Test-Path -LiteralPath $path)) {
         try {
-            $obj = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $obj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $path)
             if ($obj -and $obj.PSObject.Properties['tasks'] -and $obj.tasks) {
                 return $obj
             }
@@ -1977,7 +2565,7 @@ function Save-LocalTaskRegistry {
     param($Context, $Registry)
     $path = Get-TaskRegistryPath $Context
     if (-not $path) { return }
-    $json = $Registry | ConvertTo-Json -Depth 10
+    $json = ConvertTo-Json -InputObject $Registry -Depth 32
     Write-AtomicConnectionText $path $json
 }
 
@@ -2040,7 +2628,7 @@ function Get-TaskArchiveOverrides {
     }
     if (Test-Path -LiteralPath $path) {
         try {
-            $obj = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $obj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $path)
             if ($obj -and $obj.PSObject.Properties.Name -contains 'overrides' -and $obj.overrides) {
                 foreach ($p in $obj.overrides.PSObject.Properties) {
                     if ($p.Value -and [string]$p.Value -ne 'deleted') { $result[$p.Name] = [string]$p.Value }
@@ -2074,7 +2662,7 @@ function Get-TaskArchiveTimestamps {
     }
     if (Test-Path -LiteralPath $path) {
         try {
-            $obj = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $obj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $path)
             if ($obj -and $obj.PSObject.Properties.Name -contains 'archived_at' -and $obj.archived_at) {
                 foreach ($p in $obj.archived_at.PSObject.Properties) {
                     if ($p.Value) {
@@ -2104,10 +2692,10 @@ function Set-TaskArchiveState {
     $archivedAtRaw = @{}
     if (Test-Path -LiteralPath $path) {
         try {
-            $obj = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $obj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $path)
             if ($obj -and $obj.PSObject.Properties.Name -contains 'archived_at' -and $obj.archived_at) {
                 foreach ($p in $obj.archived_at.PSObject.Properties) {
-                    if ($p.Value) { $archivedAtRaw[$p.Name] = [string]$p.Value }
+                    if ($p.Value) { $archivedAtRaw[$p.Name] = ConvertTo-IsoDateText $p.Value }
                 }
             }
         } catch { }
@@ -2127,11 +2715,11 @@ function Set-TaskArchiveState {
     foreach ($k in ($overrides.Keys | Sort-Object)) { $ordered[$k] = $overrides[$k] }
     $orderedTs = [ordered]@{}
     foreach ($k in ($archivedAtRaw.Keys | Sort-Object)) { $orderedTs[$k] = $archivedAtRaw[$k] }
-    $payload = [pscustomobject]@{
+    $payload = ConvertTo-Json -InputObject ([pscustomobject]@{
         schema_version = 2
         overrides = [pscustomobject]$ordered
         archived_at = [pscustomobject]$orderedTs
-    } | ConvertTo-Json -Depth 4
+    }) -Depth 32
     Write-AtomicConnectionText $path $payload
 
     # Sync Ledger 1 (data\task-registry.json) & cloud retire_actions in offline fallback
@@ -2275,7 +2863,7 @@ function Remove-ArchivedTaskSession {
     $archivedAtRaw = @{}
     if (Test-Path -LiteralPath $archPath) {
         try {
-            $obj = [IO.File]::ReadAllText($archPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $obj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $archPath)
             if ($obj -and $obj.PSObject.Properties.Name -contains 'overrides' -and $obj.overrides) {
                 foreach ($p in $obj.overrides.PSObject.Properties) {
                     if ($p.Value -and [string]$p.Value -ne 'deleted') { $overrides[$p.Name] = [string]$p.Value }
@@ -2283,7 +2871,7 @@ function Remove-ArchivedTaskSession {
             }
             if ($obj -and $obj.PSObject.Properties.Name -contains 'archived_at' -and $obj.archived_at) {
                 foreach ($p in $obj.archived_at.PSObject.Properties) {
-                    if ($p.Value) { $archivedAtRaw[$p.Name] = [string]$p.Value }
+                    if ($p.Value) { $archivedAtRaw[$p.Name] = ConvertTo-IsoDateText $p.Value }
                 }
             }
         } catch { }
@@ -2294,11 +2882,11 @@ function Remove-ArchivedTaskSession {
     foreach ($k in ($overrides.Keys | Sort-Object)) { $ordered[$k] = $overrides[$k] }
     $orderedTs = [ordered]@{}
     foreach ($k in ($archivedAtRaw.Keys | Sort-Object)) { $orderedTs[$k] = $archivedAtRaw[$k] }
-    Write-AtomicConnectionText $archPath ([pscustomobject]@{
+    Write-AtomicConnectionText $archPath (ConvertTo-Json -InputObject ([pscustomobject]@{
         schema_version = 2
         overrides = [pscustomobject]$ordered
         archived_at = [pscustomobject]$orderedTs
-    } | ConvertTo-Json -Depth 4)
+    }) -Depth 32)
 
     Set-SessionAlias -Context $Context -SessionKey $SessionKey -Title ''
 
@@ -2355,8 +2943,9 @@ function Remove-ArchivedTaskSession {
     $logPath = Join-Path (Join-Path $Context.DataRoot 'logs') 'tunnel.out.log'
     if (Test-Path -LiteralPath $logPath) {
         try {
-            $lines = @([IO.File]::ReadAllLines($logPath, [Text.Encoding]::UTF8) | Where-Object { $_ -notmatch [regex]::Escape($SessionKey) })
-            Write-AtomicConnectionText $logPath (($lines -join "`r`n") + $(if ($lines.Count -gt 0) { "`r`n" } else { '' }))
+            $fullLogPath = Resolve-FullPath $logPath
+            $lines = @([IO.File]::ReadAllLines($fullLogPath, (New-Object System.Text.UTF8Encoding($false))) | Where-Object { $_ -notmatch [regex]::Escape($SessionKey) })
+            Write-AtomicConnectionText $fullLogPath (($lines -join "`r`n") + $(if ($lines.Count -gt 0) { "`r`n" } else { '' }))
             if ((Get-Variable -Name 'TunnelLogTailCache' -Scope Script -ErrorAction SilentlyContinue) -and $script:TunnelLogTailCache -and $script:TunnelLogTailCache.ContainsKey($logPath)) {
                 [void]$script:TunnelLogTailCache.Remove($logPath)
             }
@@ -2627,7 +3216,13 @@ namespace Win32 {
     }
 }
 '@
-    try { Add-Type -TypeDefinition $src -Language CSharp -ErrorAction SilentlyContinue } catch { }
+    try {
+        Add-Type -TypeDefinition $src -Language CSharp -ErrorAction Stop
+        $script:LastWindowWakeCompileError = ''
+    } catch {
+        $script:LastWindowWakeCompileError = [string]$_.Exception.Message
+        Write-Verbose "Win32.RelayWindowWake Add-Type failed: $($script:LastWindowWakeCompileError)"
+    }
     return [bool]('Win32.RelayWindowWake' -as [type])
 }
 
@@ -2910,15 +3505,14 @@ function Open-SessionWebPage {
             $tProf = if ($tVal.PSObject.Properties['browser_profile'] -and $tVal.browser_profile) { [string]$tVal.browser_profile } else { '' }
             if ($tProf -and $browserProf -and ($tProf -split ':')[0] -ne ($browserProf -split ':')[0]) { continue }
             $ageSec = 999999.0
-            $lastSeenRaw = if ($tVal.PSObject.Properties['last_seen_at'] -and $tVal.last_seen_at) {
-                [string]$tVal.last_seen_at
+            $lastSeenVal = if ($tVal.PSObject.Properties['last_seen_at'] -and $tVal.last_seen_at) {
+                $tVal.last_seen_at
             } elseif ($tVal.PSObject.Properties['last_seen'] -and $tVal.last_seen) {
-                [string]$tVal.last_seen
-            } else { '' }
-            if ($lastSeenRaw) {
-                try {
-                    $ageSec = ($nowUtc - [DateTimeOffset]::Parse($lastSeenRaw)).TotalSeconds
-                } catch { $ageSec = 999999.0 }
+                $tVal.last_seen
+            } else { $null }
+            $lastSeenDto = ConvertTo-InvariantDateTimeOffset $lastSeenVal
+            if ($null -ne $lastSeenDto) {
+                $ageSec = ($nowUtc - $lastSeenDto).TotalSeconds
             }
             if ($ageSec -gt 15.0) { continue }
             $tUuid = if ($tVal.PSObject.Properties['conv_uuid'] -and $tVal.conv_uuid) { [string]$tVal.conv_uuid } else { '' }
@@ -3116,7 +3710,7 @@ function Get-CodexCachedAvailableModels {
     $targetPath = if ($ConfigPath) { $ConfigPath } else { Join-Path (Join-Path $HOME '.codex') '.codex-global-state.json' }
     if (-not $targetPath -or -not (Test-Path -LiteralPath $targetPath)) { return @() }
     try {
-        $raw = [IO.File]::ReadAllText($targetPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        $raw = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $targetPath)
         if ($raw -and $raw.PSObject.Properties['models'] -and $raw.models) { return @($raw.models) }
     } catch {}
     return @()
@@ -3129,7 +3723,7 @@ function Get-WebBridgeState {
     $bpath = Join-Path $logDir 'web-bridge-state.json'
     if (Test-Path -LiteralPath $bpath) {
         try {
-            $raw = [IO.File]::ReadAllText($bpath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $raw = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $bpath)
             if ($raw) {
                 if (-not ($raw.PSObject.Properties.Name -contains 'available_models') -or $null -eq $raw.available_models) {
                     $raw | Add-Member -NotePropertyName 'available_models' -NotePropertyValue @() -Force
@@ -3158,7 +3752,7 @@ function Save-WebBridgeState {
     if ($State.PSObject.Properties.Name -contains 'updated_at') {
         $State.updated_at = [DateTimeOffset]::UtcNow.ToString('o')
     }
-    $json = $State | ConvertTo-Json -Depth 8
+    $json = ConvertTo-Json -InputObject $State -Depth 32
     Write-AtomicConnectionText $bpath $json
 }
 
@@ -3186,7 +3780,7 @@ function Resolve-RelayBrowserProfile {
         }
         $defSettingsPath = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'data\settings.json' } else { '' }
         if ($defSettingsPath -and (Test-Path -LiteralPath $defSettingsPath)) {
-            $rawSet = [IO.File]::ReadAllText($defSettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $rawSet = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $defSettingsPath)
             if ($rawSet -and $rawSet.PSObject.Properties['default_browser_profile'] -and $rawSet.default_browser_profile) {
                 $cfgProf2 = ([string]$rawSet.default_browser_profile).Trim()
                 if ($cfgProf2 -match '^Profile\s+\d+$' -or $cfgProf2 -eq 'Default') { return "Chrome:$cfgProf2" }
@@ -3245,7 +3839,7 @@ function Get-AvailableBrowserProfiles {
     $preferredIds = @()
     try {
         if ($ctxSettingsPath -and (Test-Path -LiteralPath $ctxSettingsPath)) {
-            $ctxSet = [IO.File]::ReadAllText($ctxSettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $ctxSet = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $ctxSettingsPath)
             if ($ctxSet -and $ctxSet.PSObject.Properties['default_browser_profile'] -and $ctxSet.default_browser_profile) {
                 $configuredDefault = ([string]$ctxSet.default_browser_profile).Trim()
             }
@@ -3254,7 +3848,7 @@ function Get-AvailableBrowserProfiles {
             }
         }
         if ($defSettingsPath -and (Test-Path -LiteralPath $defSettingsPath)) {
-            $rawSet = [IO.File]::ReadAllText($defSettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $rawSet = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $defSettingsPath)
             if ((-not $configuredDefault) -and $rawSet -and $rawSet.PSObject.Properties['default_browser_profile'] -and $rawSet.default_browser_profile) {
                 $configuredDefault = ([string]$rawSet.default_browser_profile).Trim()
             }
@@ -3275,7 +3869,7 @@ function Get-AvailableBrowserProfiles {
         $lsPath = Join-Path $b.Root 'Local State'
         if (-not (Test-Path -LiteralPath $lsPath)) { continue }
         try {
-            $ls = [IO.File]::ReadAllText($lsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $ls = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $lsPath)
             $cache = $ls.profile.info_cache
             if (-not $cache) { continue }
             foreach ($prop in $cache.PSObject.Properties) {
@@ -3286,7 +3880,7 @@ function Get-AvailableBrowserProfiles {
                 foreach ($prefFile in @('Preferences', 'Secure Preferences')) {
                     $pf = Join-Path $pFolder $prefFile
                     if (Test-Path -LiteralPath $pf) {
-                        $rawPref = [IO.File]::ReadAllText($pf, [Text.Encoding]::UTF8)
+                        $rawPref = Read-Utf8File -Path $pf
                         if ($rawPref -match 'browser-bridge|RelayStudio') {
                             $hasExt = $true
                             break
@@ -3818,7 +4412,7 @@ function Build-OfflineSessionQueueSlice {
         [pscustomobject]@{
             Id = $(if ($qItem.PSObject.Properties['id']) { [string]$qItem.id } else { '' })
             TimeText = $tStr
-            CreatedAt = $(if ($qItem.PSObject.Properties['created_at']) { [string]$qItem.created_at } else { '' })
+            CreatedAt = $(if ($qItem.PSObject.Properties['created_at']) { ConvertTo-IsoDateText $qItem.created_at } else { '' })
             Text = $dTxt
             Prompt = $(if ($qItem.PSObject.Properties['prompt']) { [string]$qItem.prompt } else { $dTxt })
             Status = [string]$qItem.status
@@ -3836,7 +4430,7 @@ function Build-OfflineSessionQueueSlice {
         [pscustomobject]@{
             Id = $(if ($qItem.PSObject.Properties['id']) { [string]$qItem.id } else { '' })
             TimeText = $tStr
-            CreatedAt = $(if ($qItem.PSObject.Properties['created_at']) { [string]$qItem.created_at } else { '' })
+            CreatedAt = $(if ($qItem.PSObject.Properties['created_at']) { ConvertTo-IsoDateText $qItem.created_at } else { '' })
             Text = $dTxt
             Prompt = $(if ($qItem.PSObject.Properties['prompt']) { [string]$qItem.prompt } else { $dTxt })
             Status = [string]$qItem.status
@@ -4215,7 +4809,7 @@ function Send-WebBridgeMessage {
         stage = $newStage
         retry_count = $newRetryCount
         max_retries = [int]$autoCfg.MaxRetries
-        wakeup_sent_at = $(if ($Mode -ne 'new_window_handover') { $nowIso } elseif ($curBreaker -and $curBreaker.PSObject.Properties['wakeup_sent_at']) { [string]$curBreaker.wakeup_sent_at } else { '' })
+        wakeup_sent_at = $(if ($Mode -ne 'new_window_handover') { $nowIso } elseif ($curBreaker -and $curBreaker.PSObject.Properties['wakeup_sent_at']) { ConvertTo-IsoDateText $curBreaker.wakeup_sent_at } else { '' })
         handover_sent_at = $(if ($Mode -eq 'new_window_handover') { $nowIso } else { '' })
         tripped_at = ''
         last_message = $statusNote
@@ -4505,7 +5099,7 @@ function Get-WindowLayoutMemory {
     }
     if (Test-Path -LiteralPath $path) {
         try {
-            $raw = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $raw = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $path)
             if ($raw) {
                 if ($raw.PSObject.Properties.Name -contains 'win_width' -and $null -ne $raw.win_width -and [double]$raw.win_width -gt 0) {
                     $result.WinWidth = [int][Math]::Min(3840, [Math]::Max(740, [int][Math]::Round([double]$raw.win_width)))
@@ -4592,7 +5186,7 @@ function Save-WindowLayoutMemory {
     } else {
         'system'
     }
-    $payload = [pscustomobject]@{
+    $payload = ConvertTo-Json -InputObject ([pscustomobject]@{
         schema_version = 1
         win_width = [int][Math]::Min(3840, [Math]::Max(740, [int][Math]::Round([double]$Layout.WinWidth)))
         win_height = [int][Math]::Min(2400, [Math]::Max(500, [int][Math]::Round([double]$Layout.WinHeight)))
@@ -4602,7 +5196,7 @@ function Save-WindowLayoutMemory {
         theme_mode = $themeModeVal
         hidden_right_pane = $hiddenPayload
         panes = $panesPayload
-    } | ConvertTo-Json -Depth 6
+    }) -Depth 32
     Write-AtomicConnectionText $path $payload
 }
 
@@ -4786,7 +5380,7 @@ function Get-SessionAliases {
     $path = if ($Context.PSObject.Properties.Name -contains 'SessionAliasesPath' -and $Context.SessionAliasesPath) { $Context.SessionAliasesPath } else { Join-Path $Context.DataRoot 'session-aliases.json' }
     if (Test-Path -LiteralPath $path) {
         try {
-            $obj = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $obj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $path)
             if ($obj -and $obj.PSObject.Properties.Name -contains 'aliases' -and $obj.aliases) {
                 foreach ($p in $obj.aliases.PSObject.Properties) {
                     if ($p.Value) { $result[$p.Name] = [string]$p.Value }
@@ -4812,7 +5406,7 @@ function Set-SessionAlias {
     }
     $ordered = [ordered]@{}
     foreach ($k in ($aliases.Keys | Sort-Object)) { $ordered[$k] = $aliases[$k] }
-    $payload = [pscustomobject]@{ schema_version = 1; aliases = [pscustomobject]$ordered } | ConvertTo-Json -Depth 4
+    $payload = ConvertTo-Json -InputObject ([pscustomobject]@{ schema_version = 1; aliases = [pscustomobject]$ordered }) -Depth 32
     Write-AtomicConnectionText $path $payload
 }
 
@@ -4820,19 +5414,10 @@ function ConvertTo-LocalDateTimeOffset {
     param($Value, $Fallback = $null)
     if ($null -eq $Value) { return $Fallback }
     try {
-        if ($Value -is [DateTimeOffset]) { return $Value.ToLocalTime() }
-        if ($Value -is [DateTime]) {
-            if ($Value.Kind -eq [DateTimeKind]::Utc) {
-                return ([DateTimeOffset]::new($Value, [TimeSpan]::Zero)).ToLocalTime()
-            }
-            return ([DateTimeOffset]$Value).ToLocalTime()
-        }
-        $s = [string]$Value
-        if (-not $s.Trim()) { return $Fallback }
-        return ([DateTimeOffset]::Parse($s, [Globalization.CultureInfo]::InvariantCulture)).ToLocalTime()
-    } catch {
-        return $Fallback
-    }
+        $dto = ConvertTo-InvariantDateTimeOffset $Value
+        if ($null -ne $dto) { return $dto.ToLocalTime() }
+    } catch { }
+    return $Fallback
 }
 
 function Get-RelayTasks {
@@ -4852,7 +5437,7 @@ function Get-RelayTasks {
     if (-not $tasksDir -or -not (Test-Path -LiteralPath $tasksDir)) { return @() }
     $tasks = @(foreach ($file in @(Get-ChildItem -LiteralPath $tasksDir -Filter 'tsk_*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 10)) {
         try {
-            $raw = [IO.File]::ReadAllText($file.FullName, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $raw = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $file.FullName)
             $created = ConvertTo-LocalDateTimeOffset $raw.created_at ([DateTimeOffset]$file.CreationTime)
             $updated = ConvertTo-LocalDateTimeOffset $raw.updated_at ([DateTimeOffset]$file.LastWriteTime)
             $stepText = ''
@@ -4967,9 +5552,10 @@ function Get-WorkspaceRecentCommits {
     foreach ($reflogPath in $candidates) {
         if (-not (Test-Path -LiteralPath $reflogPath)) { continue }
         try {
-            $fs = [IO.FileStream]::new($reflogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            $fullReflog = Resolve-FullPath $reflogPath
+            $fs = [IO.FileStream]::new($fullReflog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
             try {
-                $sr = [IO.StreamReader]::new($fs, [Text.Encoding]::UTF8)
+                $sr = [IO.StreamReader]::new($fs, (New-Object System.Text.UTF8Encoding($false)))
                 $text = $sr.ReadToEnd()
             } finally {
                 $fs.Dispose()
@@ -5006,7 +5592,7 @@ function Read-ShieldActivityMap {
     $actPath = Join-Path (Join-Path $Context.DataRoot 'logs') 'shield-activity.json'
     if (Test-Path -LiteralPath $actPath) {
         try {
-            $raw = [IO.File]::ReadAllText($actPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $raw = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $actPath)
             if ($raw -and $raw.PSObject.Properties.Name -contains 'calls' -and $raw.calls) {
                 foreach ($p in $raw.calls.PSObject.Properties) {
                     $map[$p.Name] = $p.Value
@@ -5247,10 +5833,11 @@ function Get-TunnelActivityPulse {
         if (-not (Get-Variable -Name 'TunnelLogTailCache' -Scope Script -ErrorAction SilentlyContinue)) {
             $script:TunnelLogTailCache = @{}
         }
-        $fileInfo = Get-Item -LiteralPath $logPath -ErrorAction Stop
+        $fullLogPath = Resolve-FullPath $logPath
+        $fileInfo = Get-Item -LiteralPath $fullLogPath -ErrorAction Stop
         $fileLen = [long]$fileInfo.Length
         $cacheEntry = if ($script:TunnelLogTailCache.ContainsKey($logPath)) { $script:TunnelLogTailCache[$logPath] } else { $null }
-        $fs = [IO.FileStream]::new($logPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $fs = [IO.FileStream]::new($fullLogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
         try {
             $headCount = [int][Math]::Min([long]256, $fileLen)
             $headBuf = New-Object byte[] $headCount
@@ -6060,11 +6647,31 @@ function Get-ConnectionDisplayState {
             $ready = Invoke-ConnectionProbe ($urlProbe + '/readyz')
             $readyStatus = [int]$ready.Status
             if ($readyStatus -eq 200) {
-                $activeProfileText = if (Test-Path -LiteralPath $Context.ProfilePath) { [IO.File]::ReadAllText($Context.ProfilePath) } else { '' }
-                if ($activeProfileText -match (':' + $shieldPort + '/mcp')) {
+                $activeProfileText = if (Test-Path -LiteralPath $Context.ProfilePath) { Read-Utf8File -Path $Context.ProfilePath } else { '' }
+                $rtPrivPort = 0; $rtShieldPid = 0; $rtShieldTicks = 0L
+                if (Test-Path -LiteralPath $Context.StatePath) {
+                    try {
+                        $rtObj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $Context.StatePath)
+                        if ($rtObj) {
+                            if ($rtObj.PSObject.Properties.Name -contains 'private_shield_port') { $rtPrivPort = [int]$rtObj.private_shield_port }
+                            if ($rtObj.PSObject.Properties.Name -contains 'shield_pid') { $rtShieldPid = [int]$rtObj.shield_pid }
+                            if ($rtObj.PSObject.Properties.Name -contains 'shield_start_ticks') { $rtShieldTicks = [long]$rtObj.shield_start_ticks }
+                        }
+                    } catch {}
+                }
+                $usesPrivateShield = ($rtPrivPort -gt 0) -and ($activeProfileText -match (':' + $rtPrivPort + '/mcp'))
+                $usesPublicShield = ($activeProfileText -match (':' + $shieldPort + '/mcp'))
+                if ($usesPrivateShield -or $usesPublicShield) {
                     $activeProfileHasShield = $true
                     $shieldProbe = Invoke-ConnectionProbe "http://127.0.0.1:$shieldPort/shieldz"
                     $shieldStatus = [int]$shieldProbe.Status
+                    if ($usesPrivateShield -and $shieldStatus -eq 200) {
+                        $privReady = ($shieldProbe.Body -match '"private_transport"\s*:\s*true') -and (Test-LocalTcpPortOpen -Port $rtPrivPort)
+                        if ($privReady -and $rtShieldPid -gt 0 -and $rtShieldTicks -gt 0) {
+                            $privReady = ((Get-ProcessStartTicksSafe -ProcessId $rtShieldPid) -eq $rtShieldTicks)
+                        }
+                        if (-not $privReady) { $shieldStatus = 503 }
+                    }
                 }
             }
         }
@@ -6159,19 +6766,19 @@ function Set-AcpConcurrencyLimit {
     } else {
         $settings | Add-Member -NotePropertyName 'acp_max_concurrent_prompts' -NotePropertyValue $Limit -Force
     }
-    Write-AtomicConnectionText $Context.SettingsPath ($settings | ConvertTo-Json -Depth 5)
+    Write-AtomicConnectionText $Context.SettingsPath (ConvertTo-Json -InputObject $settings -Depth 32)
 
     # Sync to official control-panel-settings.json if present
     $cpPath = if ($settings.runtime_root) { Join-Path $settings.runtime_root 'control-panel-settings.json' } else { '' }
     if ($cpPath -and (Test-Path -LiteralPath $cpPath)) {
         try {
-            $cpObj = [IO.File]::ReadAllText($cpPath) | ConvertFrom-Json
+            $cpObj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $cpPath)
             if ($cpObj.PSObject.Properties.Name -contains 'acp_max_concurrent_prompts') {
                 $cpObj.acp_max_concurrent_prompts = $Limit
             } else {
                 $cpObj | Add-Member -NotePropertyName 'acp_max_concurrent_prompts' -NotePropertyValue $Limit -Force
             }
-            Write-AtomicConnectionText $cpPath ($cpObj | ConvertTo-Json -Depth 8)
+            Write-AtomicConnectionText $cpPath (ConvertTo-Json -InputObject $cpObj -Depth 32)
         } catch {}
     }
 
@@ -6265,11 +6872,11 @@ if out.isdigit():
             addr = base + size
 "@
                 $tmpPy = Join-Path $Context.DataRoot 'set_acp_limit_temp.py'
-                [IO.File]::WriteAllText($tmpPy, $pyPatch, (New-Object Text.UTF8Encoding($false)))
+                Write-Utf8File -Path $tmpPy -Text $pyPatch
                 try {
                     $pyCmd = Get-PythonLauncherPath
                     if ($pyCmd) {
-                        Start-Process -FilePath $pyCmd -ArgumentList @($tmpPy) -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue | Out-Null
+                        Start-Process -FilePath $pyCmd -ArgumentList @((ConvertTo-NativeArgument $tmpPy)) -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue | Out-Null
                     }
                 } finally {
                     if (Test-Path -LiteralPath $tmpPy) { Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue }
@@ -6406,11 +7013,12 @@ function Get-DetectedCliAgents {
 Set-Alias -Name Discover-LocalCliAgents -Value Get-DetectedCliAgents
 
 function Add-CustomCliAgent {
+    [CmdletBinding()]
     param(
         $Context,
         [string]$CommandPath,
         [string]$DisplayName = '',
-        [string[]]$Args = @()
+        [Alias('Args')][string[]]$AgentArgs = @()
     )
     $cleanPath = if ($CommandPath) { $CommandPath.Trim() } else { '' }
     if (-not $cleanPath -or -not (Test-Path -LiteralPath $cleanPath)) {
@@ -6429,11 +7037,11 @@ function Add-CustomCliAgent {
         display_name = $disp
         kind = 'custom'
         command = $fullPath
-        args = @($Args)
+        args = @($AgentArgs)
     }
     $updatedList = @($filtered) + @($newEntry)
     $settings | Add-Member -NotePropertyName 'custom_cli_agents' -NotePropertyValue $updatedList -Force
-    Write-AtomicConnectionText $Context.SettingsPath ($settings | ConvertTo-Json -Depth 6)
+    Write-AtomicConnectionText $Context.SettingsPath (ConvertTo-Json -InputObject $settings -Depth 32)
     $agents = @(Get-DetectedCliAgents -ForceRescan -Settings $settings -Context $Context)
     return [pscustomobject]@{
         AddedAgent = $newEntry
@@ -6515,13 +7123,13 @@ function Set-CoreEngineConfig {
         $script:BrowserProfilesCache = $null
         [void](Invoke-StudioHubAction -Context $Context -Payload @{ action = 'set_global_settings'; default_browser_profile = $cleanDefProf })
     }
-    Write-AtomicConnectionText $Context.SettingsPath ($settings | ConvertTo-Json -Depth 6)
+    Write-AtomicConnectionText $Context.SettingsPath (ConvertTo-Json -InputObject $settings -Depth 32)
 
     # Sync to legacy control-panel-settings.json if present
     $cpPath = if ($settings.runtime_root) { Join-Path $settings.runtime_root 'control-panel-settings.json' } else { '' }
     if ($cpPath -and (Test-Path -LiteralPath $cpPath)) {
         try {
-            $cpObj = [IO.File]::ReadAllText($cpPath) | ConvertFrom-Json
+            $cpObj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $cpPath)
             if ($AcpDefaultProfile -and $AcpDefaultProfile.Trim()) {
                 if ($cpObj.PSObject.Properties.Name -contains 'acp_default_profile') { $cpObj.acp_default_profile = $AcpDefaultProfile.Trim() }
                 else { $cpObj | Add-Member -NotePropertyName 'acp_default_profile' -NotePropertyValue $AcpDefaultProfile.Trim() -Force }
@@ -6530,7 +7138,7 @@ function Set-CoreEngineConfig {
                 if ($cpObj.PSObject.Properties.Name -contains 'browser_enabled') { $cpObj.browser_enabled = [bool]$BrowserEnabled }
                 else { $cpObj | Add-Member -NotePropertyName 'browser_enabled' -NotePropertyValue ([bool]$BrowserEnabled) -Force }
             }
-            Write-AtomicConnectionText $cpPath ($cpObj | ConvertTo-Json -Depth 8)
+            Write-AtomicConnectionText $cpPath (ConvertTo-Json -InputObject $cpObj -Depth 32)
         } catch {}
     }
 
@@ -6939,11 +7547,9 @@ function Get-TailscaleFunnelSelfUrl {
     $tsExe = Resolve-TailscaleClientPath -TailscalePath $TailscalePath -Context $Context
     if (-not $tsExe) { return '' }
     try {
-        $rawOut = & $tsExe status --json 2>$null
-        if (-not $rawOut) { return '' }
-        $jsonStr = ($rawOut -join "`n").Trim()
-        if (-not $jsonStr) { return '' }
-        $statusObj = $jsonStr | ConvertFrom-Json
+        $stRes = Invoke-TailscaleCliFast -TailscaleExe $tsExe -Arguments @('status', '--json') -TimeoutMs 2500
+        if (-not $stRes.StdOut -or -not $stRes.StdOut.Trim()) { return '' }
+        $statusObj = ConvertFrom-JsonCompat -Json $stRes.StdOut.Trim()
         $backendState = if ($statusObj -and $statusObj.PSObject.Properties['BackendState']) { [string]$statusObj.BackendState } else { '' }
         if ($backendState -eq 'Running' -and $statusObj.PSObject.Properties['Self'] -and $statusObj.Self -and $statusObj.Self.PSObject.Properties['DNSName'] -and $statusObj.Self.DNSName) {
             $dnsName = ([string]$statusObj.Self.DNSName).Trim().TrimEnd('.')
@@ -6990,9 +7596,11 @@ function Resolve-PublicMcpDohIpv4List {
     param(
         [string]$HostName,
         $Context = $null,
-        [int]$TimeoutMs = 1200
+        [int]$TimeoutMs = 1200,
+        [DateTime]$DeadlineUtc = [DateTime]::MinValue
     )
     if (-not $HostName) { return @() }
+    if ($DeadlineUtc -eq [DateTime]::MinValue) { $DeadlineUtc = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs) }
     $cleanHost = $HostName.Trim().TrimEnd('.').ToLowerInvariant()
     $parsedLiteral = $null
     if ([Net.IPAddress]::TryParse($cleanHost, [ref]$parsedLiteral)) {
@@ -7006,7 +7614,7 @@ function Resolve-PublicMcpDohIpv4List {
         }
     }
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        [void](Enable-Tls12)
     } catch { }
     if (-not $script:PublicMcpDohDisableForTest) {
         $proxyRes = Resolve-EffectiveOutboundProxyEnv -Context $Context
@@ -7020,27 +7628,42 @@ function Resolve-PublicMcpDohIpv4List {
         foreach ($dohUrl in $dohEndpoints) {
             foreach ($pUrl in $proxyCandidates) {
                 $resp = $null
+                $req = $null
+                $left = [int]($DeadlineUtc - [DateTime]::UtcNow).TotalMilliseconds
+                if ($left -le 0) { return @() }
                 try {
                     $req = [Net.HttpWebRequest]::Create($dohUrl)
                     $req.Method = 'GET'
                     $req.Accept = 'application/dns-json'
-                    $req.Timeout = $TimeoutMs
-                    $req.ReadWriteTimeout = $TimeoutMs
+                    $req.Timeout = [Math]::Min($TimeoutMs,$left)
+                    $req.ReadWriteTimeout = [Math]::Min($TimeoutMs,$left)
                     if ($pUrl) {
                         $req.Proxy = New-Object System.Net.WebProxy($pUrl)
                     } else {
                         $req.Proxy = $null
                     }
-                    $resp = $req.GetResponse()
-                    $stream = $resp.GetResponseStream()
-                    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)
+                    $requestTask = $req.BeginGetResponse($null,$null)
                     try {
-                        $body = $reader.ReadToEnd()
-                    } finally {
-                        $reader.Dispose()
-                    }
+                        if (-not $requestTask.AsyncWaitHandle.WaitOne([Math]::Min($TimeoutMs,$left))) { $req.Abort(); continue }
+                        $resp = $req.EndGetResponse($requestTask)
+                    } finally { $requestTask.AsyncWaitHandle.Close() }
+                    $stream = $resp.GetResponseStream()
+                    $bodyBuffer = New-Object byte[] 16384
+                    $bodyCount = 0
+                    try {
+                        while ($bodyCount -lt $bodyBuffer.Length) {
+                            $left = [int]($DeadlineUtc - [DateTime]::UtcNow).TotalMilliseconds
+                            if ($left -le 0) { throw 'dns_deadline' }
+                            $readTask = $stream.ReadAsync($bodyBuffer,$bodyCount,$bodyBuffer.Length-$bodyCount)
+                            if (-not $readTask.Wait([Math]::Min($TimeoutMs,$left))) { throw 'dns_deadline' }
+                            if ($readTask.Result -le 0) { break }
+                            $bodyCount += $readTask.Result
+                            if ($resp.ContentLength -ge 0 -and $bodyCount -ge $resp.ContentLength) { break }
+                        }
+                        $body = [Text.Encoding]::UTF8.GetString($bodyBuffer,0,$bodyCount)
+                    } finally { $stream.Dispose() }
                     if ($body) {
-                        $json = $body | ConvertFrom-Json
+                        $json = ConvertFrom-JsonCompat -Json $body
                         if ($json -and $json.PSObject.Properties['Answer'] -and $json.Answer) {
                             $validIps = New-Object 'System.Collections.Generic.List[string]'
                             foreach ($ans in @($json.Answer)) {
@@ -7064,6 +7687,7 @@ function Resolve-PublicMcpDohIpv4List {
                 } catch {
                 } finally {
                     if ($resp) { try { $resp.Dispose() } catch { } }
+                    if ($req) { try { $req.Abort() } catch { } }
                 }
             }
         }
@@ -7076,7 +7700,8 @@ function Resolve-PublicMcpDohIpv4List {
             $rawSysIps = @(& $script:PublicMcpSystemDnsOverride $cleanHost | ForEach-Object { [string]$_ })
         } else {
             $dnsTask = [System.Net.Dns]::GetHostAddressesAsync($cleanHost)
-            if ($dnsTask.Wait([Math]::Max(800, $TimeoutMs))) {
+            $remainingDns = [int]($DeadlineUtc - [DateTime]::UtcNow).TotalMilliseconds
+            if ($remainingDns -gt 0 -and $dnsTask.Wait([Math]::Min($TimeoutMs,$remainingDns))) {
                 foreach ($addr in @($dnsTask.Result)) {
                     if ($null -ne $addr -and $addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
                         $rawSysIps += $addr.IPAddressToString
@@ -7104,90 +7729,11 @@ function Resolve-PublicMcpDohIpv4List {
 }
 
 function Test-PublicMcpEdgeHealth {
-    param(
-        [string]$Url,
-        $Context = $null,
-        [int]$TimeoutMs = 8000,
-        [int]$SlowThresholdMs = 5000
-    )
-    if ($script:PublicMcpEdgeProbeOverride -is [scriptblock]) {
-        return (& $script:PublicMcpEdgeProbeOverride $Url $Context $TimeoutMs $SlowThresholdMs)
+    param([string]$Url, $Context = $null, [int]$TimeoutMs = 11000, [int]$SlowThresholdMs = 5000)
+    if ($Context -and $Context.DataRoot -and $Url) {
+        return (Invoke-PublicTunnelSharedProbe -Context $Context -Url $Url -TimeoutMs $TimeoutMs -SlowThresholdMs $SlowThresholdMs -Force)
     }
-    if (-not $Url) {
-        return [pscustomobject]@{ Reachable = $false; Phase = 'Offline'; PublicRttMs = 0; IngressIp = '' }
-    }
-    if ($Context -and ($Context.Isolated -or ([string]$Context.DataRoot -match 'connection-test-'))) {
-        return [pscustomobject]@{ Reachable = $true; Phase = 'Online'; PublicRttMs = 15; IngressIp = '203.0.113.10' }
-    }
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $uriObj = [Uri]$Url
-        $hostName = $uriObj.Host
-        $portNum = if ($uriObj.Port -gt 0) { $uriObj.Port } else { 443 }
-        $dohTimeout = [Math]::Min(1200, [Math]::Max(500, $TimeoutMs))
-        $ips = @(Resolve-PublicMcpDohIpv4List -HostName $hostName -Context $Context -TimeoutMs $dohTimeout)
-        if ($ips.Count -eq 0) {
-            return [pscustomobject]@{ Reachable = $false; Phase = 'Offline'; PublicRttMs = 0; IngressIp = '' }
-        }
-        foreach ($ip in @($ips | Select-Object -First 2)) {
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            $tcp = New-Object System.Net.Sockets.TcpClient([System.Net.Sockets.AddressFamily]::InterNetwork)
-            $ssl = $null
-            try {
-                $iar = $tcp.BeginConnect($ip, $portNum, $null, $null)
-                if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false) -or -not $tcp.Connected) {
-                    continue
-                }
-                try { $tcp.EndConnect($iar) } catch { continue }
-                $remMs = [Math]::Max(1500, $TimeoutMs - [int]$sw.ElapsedMilliseconds)
-                $tcp.ReceiveTimeout = $remMs
-                $tcp.SendTimeout = $remMs
-                $netStream = $tcp.GetStream()
-                $netStream.ReadTimeout = $remMs
-                $netStream.WriteTimeout = $remMs
-                $ssl = New-Object System.Net.Security.SslStream($netStream, $false)
-                $ssl.ReadTimeout = $remMs
-                $ssl.WriteTimeout = $remMs
-                $ssl.AuthenticateAsClient($hostName)
-                $remReadMs = [Math]::Max(1500, $TimeoutMs - [int]$sw.ElapsedMilliseconds)
-                $ssl.ReadTimeout = $remReadMs
-                $ssl.WriteTimeout = $remReadMs
-                $reqText = "GET /.well-known/oauth-protected-resource HTTP/1.1`r`nHost: $hostName`r`nUser-Agent: RelayStudio-EdgeProbe/1.0`r`nAccept: application/json, */*`r`nConnection: close`r`n`r`n"
-                $reqBytes = [Text.Encoding]::ASCII.GetBytes($reqText)
-                $ssl.Write($reqBytes, 0, $reqBytes.Length)
-                $ssl.Flush()
-                $respBuf = New-Object byte[] 512
-                $readLen = $ssl.Read($respBuf, 0, $respBuf.Length)
-                $sw.Stop()
-                if ($readLen -gt 0) {
-                    $headStr = [Text.Encoding]::ASCII.GetString($respBuf, 0, $readLen)
-                    $statusLine = ($headStr -split "`r?`n")[0]
-                    if ($statusLine -match '^HTTP/\d+\.\d+\s+(\d{3})\b') {
-                        $code = [int]$Matches[1]
-                        if ($code -in @(200, 401, 405)) {
-                            $rttMs = [Math]::Max(1, [int][Math]::Round($sw.Elapsed.TotalMilliseconds))
-                            $phase = if ($rttMs -le $SlowThresholdMs) { 'Online' } else { 'Degraded' }
-                            return [pscustomobject]@{
-                                Reachable   = $true
-                                Phase       = $phase
-                                PublicRttMs = [int]$rttMs
-                                IngressIp   = [string]$ip
-                            }
-                        }
-                    }
-                }
-            } catch {
-            } finally {
-                if ($ssl) { try { $ssl.Dispose() } catch { } }
-                try { $tcp.Close() } catch { }
-            }
-        }
-        $cleanKey = $hostName.Trim().TrimEnd('.').ToLowerInvariant()
-        if ($script:PublicDohIpCache.ContainsKey($cleanKey)) {
-            [void]$script:PublicDohIpCache.Remove($cleanKey)
-        }
-    } catch { }
-    return [pscustomobject]@{ Reachable = $false; Phase = 'Offline'; PublicRttMs = 0; IngressIp = '' }
+    Invoke-PublicTunnelEdgeProbe -Url $Url -Context $Context -TimeoutMs $TimeoutMs -SlowThresholdMs $SlowThresholdMs
 }
 
 function Test-PublicMcpUrlFastReachable {
@@ -7225,7 +7771,7 @@ function Get-PublicMcpTunnelState {
             $saved = if ($jsonCached -and $jsonCached.Sig -eq $stateSig -and $null -ne $jsonCached.Saved) {
                 $jsonCached.Saved
             } else {
-                $parsedSaved = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+                $parsedSaved = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $path)
                 $script:PublicMcpTunnelJsonCache[$path] = @{ Sig = $stateSig; Saved = $parsedSaved }
                 $parsedSaved
             }
@@ -7238,7 +7784,7 @@ function Get-PublicMcpTunnelState {
             $fbFrom = if ($saved.PSObject.Properties['FallbackFrom'] -and $saved.FallbackFrom) { [string]$saved.FallbackFrom } else { '' }
             $savedRttMs = if ($saved.PSObject.Properties['PublicRttMs'] -and $null -ne $saved.PublicRttMs) { [int]$saved.PublicRttMs } else { 0 }
             $savedIngressIp = if ($saved.PSObject.Properties['VerifiedIngressIp'] -and $saved.VerifiedIngressIp) { [string]$saved.VerifiedIngressIp } else { '' }
-            $savedLastChecked = if ($saved.PSObject.Properties['LastCheckedUtc'] -and $saved.LastCheckedUtc) { [string]$saved.LastCheckedUtc } else { '' }
+            $savedLastChecked = if ($saved.PSObject.Properties['LastCheckedUtc'] -and $saved.LastCheckedUtc) { ConvertTo-IsoDateText $saved.LastCheckedUtc } else { '' }
             if ($mode -in @('tailscale', 'external_fixed')) {
                 $fixedUrl = if ($saved.PSObject.Properties['FixedUrl'] -and $saved.FixedUrl) {
                     [string]$saved.FixedUrl
@@ -7356,7 +7902,8 @@ function Get-PublicMcpTunnelState {
             $bytesRead = 0
             if ($logSig -ne '0:0:0') {
                 # cloudflared holds this file open for writes; allow that writer and log rotation.
-                $logStream = [IO.File]::Open($logPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                $fullLogPath = Resolve-FullPath $logPath
+                $logStream = [IO.File]::Open($fullLogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
                 try {
                     $fileLen = $logStream.Length
                     if ($fileLen -gt 8192) {
@@ -7433,7 +7980,11 @@ function Start-PublicMcpTunnel {
     [IO.Directory]::CreateDirectory($Context.DataRoot) | Out-Null
     $lockPath = Join-Path $Context.DataRoot 'public-mcp-tunnel.lock'
     $lock = $null
+    $lifecycleLock = $null
     try {
+        $lifecycleLock = Enter-PublicTunnelFileLock -Path (Join-Path $Context.DataRoot 'public-tunnel-lifecycle.lock')
+        Assert-LegacyPublicTunnelOwnership -Context $Context -Stopping
+        Assert-LegacyPublicTunnelOwnership -Context $Context -Url $FixedDomain -Token $Token
         $deadline = [DateTime]::UtcNow.AddSeconds(5)
         while (-not $lock) {
             try { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
@@ -7450,8 +8001,8 @@ function Start-PublicMcpTunnel {
                 if ($state.HealthPhase -notin @('Online', 'Degraded')) {
                     $canShortCircuit = $false
                 } elseif ((-not $isIsolatedCtx) -or $hasEdgeOverride) {
-                    $checkedDto = [DateTimeOffset]::MinValue
-                    if (-not $state.LastCheckedUtc -or -not [DateTimeOffset]::TryParse([string]$state.LastCheckedUtc, [ref]$checkedDto) -or ([DateTimeOffset]::UtcNow - $checkedDto).TotalSeconds -gt 120) {
+                    $checkedDto = ConvertTo-InvariantDateTimeOffset $state.LastCheckedUtc
+                    if ($null -eq $checkedDto -or ([DateTimeOffset]::UtcNow - $checkedDto).TotalSeconds -gt 120) {
                         $canShortCircuit = $false
                     }
                 }
@@ -7491,12 +8042,9 @@ function Start-PublicMcpTunnel {
                 if ($tsExe) {
                     $tsSelfUrl = Get-TailscaleFunnelSelfUrl -TailscalePath $tsExe -Context $Context
                     try {
-                        if ($tsExe -match '\.(cmd|bat)$') {
-                            & $tsExe funnel --bg $Port 2>&1 | Out-Null
-                            if ($LASTEXITCODE -eq 0) { $tsFunnelOk = $true }
-                        } elseif ($tsSelfUrl -or $TailscalePath) {
-                            $tsProc = Start-Process -FilePath $tsExe -ArgumentList @('funnel', '--bg', "$Port") -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue
-                            if ($tsProc -and $tsProc.WaitForExit(3500) -and $tsProc.ExitCode -eq 0) { $tsFunnelOk = $true }
+                        if (($tsExe -match '\.(cmd|bat)$') -or $tsSelfUrl -or $TailscalePath) {
+                            $funRes = Invoke-TailscaleCliFast -TailscaleExe $tsExe -Arguments @('funnel', '--bg', "$Port") -TimeoutMs 3500
+                            if (-not $funRes.TimedOut -and $funRes.ExitCode -eq 0) { $tsFunnelOk = $true }
                         }
                     } catch { }
                 }
@@ -7542,7 +8090,7 @@ function Start-PublicMcpTunnel {
                     PublicRttMs       = [int]$rttMs
                     VerifiedIngressIp = $ingressIp
                     LastCheckedUtc    = [DateTime]::UtcNow.ToString('o')
-                } | ConvertTo-Json)
+                } | ConvertTo-Json -Depth 32)
                 return (Get-PublicMcpTunnelState $Context)
             } else {
                 $isRunning = $true
@@ -7583,7 +8131,7 @@ function Start-PublicMcpTunnel {
                     PublicRttMs       = [int]$rttMs
                     VerifiedIngressIp = $ingressIp
                     LastCheckedUtc    = [DateTime]::UtcNow.ToString('o')
-                } | ConvertTo-Json)
+                } | ConvertTo-Json -Depth 32)
                 return (Get-PublicMcpTunnelState $Context)
             }
         }
@@ -7596,13 +8144,8 @@ function Start-PublicMcpTunnel {
                 if ($autoTsUrl) {
                     $tsOk = $false
                     try {
-                        if ($tsExe -match '\.(cmd|bat)$') {
-                            & $tsExe funnel --bg $Port 2>&1 | Out-Null
-                            if ($LASTEXITCODE -eq 0) { $tsOk = $true }
-                        } else {
-                            $tsProc = Start-Process -FilePath $tsExe -ArgumentList @('funnel', '--bg', "$Port") -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue
-                            if ($tsProc -and $tsProc.WaitForExit(3500) -and $tsProc.ExitCode -eq 0) { $tsOk = $true }
-                        }
+                        $funRes = Invoke-TailscaleCliFast -TailscaleExe $tsExe -Arguments @('funnel', '--bg', "$Port") -TimeoutMs 3500
+                        if (-not $funRes.TimedOut -and $funRes.ExitCode -eq 0) { $tsOk = $true }
                     } catch { }
                     if ($tsOk) {
                         $edgeOk = $true
@@ -7638,7 +8181,7 @@ function Start-PublicMcpTunnel {
                                 PublicRttMs       = $(if ($edgeOk) { [int]$rttMs } else { 0 })
                                 VerifiedIngressIp = $(if ($edgeOk) { $ingressIp } else { '' })
                                 LastCheckedUtc    = [DateTime]::UtcNow.ToString('o')
-                            } | ConvertTo-Json)
+                            } | ConvertTo-Json -Depth 32)
                             return (Get-PublicMcpTunnelState $Context)
                         }
                     }
@@ -7662,13 +8205,14 @@ function Start-PublicMcpTunnel {
         }
         # cloudflared writes its own logfile, avoiding pipe-buffer deadlocks. Use --protocol http2 for VPN/TUN resilience.
         $logPath = Join-Path $Context.DataRoot 'public-mcp-tunnel.log'
-        [IO.File]::WriteAllText($logPath, '')
+        Write-Utf8File -Path $logPath -Text ''
+        $quotedLogPath = ConvertTo-NativeArgument $logPath
         $cfMode = if ($fixedUrl -and $cleanToken) { 'cloudflared_named' } else { 'cloudflared_quick' }
         if ($fixedUrl -and $cleanToken) {
-            $info.Arguments = 'tunnel --no-autoupdate --protocol http2 --no-chunked-encoding --logfile "' + $logPath + '" run'
+            $info.Arguments = 'tunnel --no-autoupdate --protocol http2 --no-chunked-encoding --logfile ' + $quotedLogPath + ' run'
             $info.EnvironmentVariables['TUNNEL_TOKEN'] = $cleanToken
         } else {
-            $info.Arguments = 'tunnel --no-autoupdate --protocol http2 --no-chunked-encoding --logfile "' + $logPath + '" --url http://127.0.0.1:' + $Port
+            $info.Arguments = 'tunnel --no-autoupdate --protocol http2 --no-chunked-encoding --logfile ' + $quotedLogPath + ' --url http://127.0.0.1:' + $Port
         }
         $proc = [Diagnostics.Process]::Start($info)
         $procTicks = $proc.StartTime.ToUniversalTime().Ticks
@@ -7689,7 +8233,7 @@ function Start-PublicMcpTunnel {
             PublicRttMs       = 0
             VerifiedIngressIp = ''
             LastCheckedUtc    = [DateTime]::UtcNow.ToString('o')
-        } | ConvertTo-Json)
+        } | ConvertTo-Json -Depth 32)
         $deadline = [DateTime]::UtcNow.AddSeconds(12)
         do {
             Start-Sleep -Milliseconds 150
@@ -7714,16 +8258,19 @@ function Start-PublicMcpTunnel {
                 PublicRttMs       = 0
                 VerifiedIngressIp = ''
                 LastCheckedUtc    = [DateTime]::UtcNow.ToString('o')
-            } | ConvertTo-Json)
+            } | ConvertTo-Json -Depth 32)
             $state = Get-PublicMcpTunnelState $Context
         }
         return $state
-    } finally { if ($lock) { $lock.Dispose() } }
+    } finally { if ($lock) { $lock.Dispose() }; if ($lifecycleLock) { $lifecycleLock.Dispose() } }
 }
 
 function Stop-PublicMcpTunnel {
     param($Context)
     [IO.Directory]::CreateDirectory($Context.DataRoot) | Out-Null
+    $lifecycleLock = Enter-PublicTunnelFileLock -Path (Join-Path $Context.DataRoot 'public-tunnel-lifecycle.lock')
+    try {
+    Assert-LegacyPublicTunnelOwnership -Context $Context -Stopping
     $lockPath = Join-Path $Context.DataRoot 'public-mcp-tunnel.lock'
     $lock = $null
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
@@ -7735,19 +8282,12 @@ function Stop-PublicMcpTunnel {
         $path = Join-Path $Context.DataRoot 'public-mcp-tunnel.json'
         if (Test-Path -LiteralPath $path) {
             try {
-                $saved = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+                $saved = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $path)
                 $mode = if ($saved.PSObject.Properties['Mode'] -and $saved.Mode) { [string]$saved.Mode } else { 'cloudflared' }
                 if ($mode -eq 'tailscale') {
                     $tsExe = Resolve-TailscaleClientPath -TailscalePath $(if ($saved.PSObject.Properties['TailscalePath']) { [string]$saved.TailscalePath } else { '' }) -Context $Context
                     if ($tsExe) {
-                        try {
-                            if ($tsExe -match '\.(cmd|bat)$') {
-                                & $tsExe funnel --https=443 off 2>&1 | Out-Null
-                            } else {
-                                $tsOffProc = Start-Process -FilePath $tsExe -ArgumentList @('funnel', '--https=443', 'off') -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue
-                                if ($tsOffProc) { [void]$tsOffProc.WaitForExit(2500) }
-                            }
-                        } catch { }
+                        [void](Invoke-TailscaleCliFast -TailscaleExe $tsExe -Arguments @('funnel', '--https=443', 'off') -TimeoutMs 2500)
                     }
                 }
             } catch { }
@@ -7758,6 +8298,7 @@ function Stop-PublicMcpTunnel {
         Clear-PublicMcpTunnelLogCache
     } finally { if ($lock) { $lock.Dispose() } }
     if ($script:ConnectionProfilesCache) { $script:ConnectionProfilesCache.Clear() }
+    } finally { $lifecycleLock.Dispose() }
 }
 
 # ======================== Unified Public Tunnel Pool ========================
@@ -7847,7 +8388,7 @@ function Write-PublicTunnelsPoolPayload {
         })
         items                = @($SerializedItems)
     })
-    Write-AtomicConnectionText $poolPath ($payloadObj | ConvertTo-Json -Depth 6)
+    Write-AtomicConnectionText $poolPath (ConvertTo-Json -InputObject $payloadObj -Depth 32)
     $script:PublicTunnelsPoolCache = @{}
 }
 
@@ -7865,6 +8406,9 @@ function Copy-PublicTunnelsPoolState {
             PlainKey       = [string]$it.PlainKey
             MaskedKey      = [string]$it.MaskedKey
             DesiredRunning = [bool]$it.DesiredRunning
+            IntentKnown = [bool](Get-PublicTunnelField $it 'IntentKnown' $false)
+            AutoRecover = [bool](Get-PublicTunnelField $it 'AutoRecover' $true)
+            OperationVersion = [long](Get-PublicTunnelField $it 'OperationVersion' 0)
             Mode           = [string]$it.Mode
             ModeLabel      = [string]$it.ModeLabel
         }
@@ -7976,12 +8520,15 @@ function Get-PublicTunnelsPool {
 
     $diskObj = $null
     try {
-        $diskObj = [IO.File]::ReadAllText($poolPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        $diskObj = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $poolPath)
     } catch {
         $diskObj = $null
     }
 
     $builtinDesired = $false
+    $builtinIntentKnown = $true
+    $builtinAutoRecover = $true
+    $builtinOperationVersion = 0L
     $rawCustomItems = New-Object 'System.Collections.Generic.List[object]'
     $seenIds = @{ 'pub_builtin_quick' = $true }
     if ($diskObj -and $diskObj.PSObject.Properties['items'] -and $diskObj.items) {
@@ -7993,6 +8540,9 @@ function Get-PublicTunnelsPool {
                 if ($rawIt.PSObject.Properties['desired_running'] -and $null -ne $rawIt.desired_running) {
                     $builtinDesired = [bool]$rawIt.desired_running
                 }
+                $builtinIntentKnown = [bool](Get-PublicTunnelField $rawIt 'intent_known' $true)
+                $builtinAutoRecover = [bool](Get-PublicTunnelField $rawIt 'auto_recover' $true)
+                $builtinOperationVersion = [long](Get-PublicTunnelField $rawIt 'operation_version' 0)
                 continue
             }
             if ($seenIds.ContainsKey($itId)) { continue }
@@ -8012,6 +8562,9 @@ function Get-PublicTunnelsPool {
         PlainKey       = ''
         MaskedKey      = ''
         DesiredRunning = $builtinDesired
+        IntentKnown = $builtinIntentKnown
+        AutoRecover = $builtinAutoRecover
+        OperationVersion = $builtinOperationVersion
         Mode           = 'quick'
         ModeLabel      = '免费临时隧道'
     })
@@ -8045,6 +8598,9 @@ function Get-PublicTunnelsPool {
             PlainKey       = $plain
             MaskedKey      = $masked
             DesiredRunning = $desired
+            IntentKnown = [bool](Get-PublicTunnelField $cIt 'intent_known' ([bool]$desired))
+            AutoRecover = [bool](Get-PublicTunnelField $cIt 'auto_recover' $true)
+            OperationVersion = [long](Get-PublicTunnelField $cIt 'operation_version' 0)
             Mode           = $mInfo.Mode
             ModeLabel      = $mInfo.ModeLabel
         })
@@ -8073,9 +8629,16 @@ function Get-PublicTunnelsPool {
         Items              = @($hydratedItems.ToArray())
     }
     $postSig = Get-PublicTunnelsPoolCacheSignature -Context $Context -PoolPath $poolPath
-    $script:PublicTunnelsPoolCache[$cacheKey] = @{
-        Signature = $postSig
-        State     = (Copy-PublicTunnelsPoolState $poolState)
+    # A concurrent writer may replace the pool after its bytes were read. Never
+    # associate that newer signature with this older snapshot: the next read
+    # must reload the durable intent instead of retaining stale state indefinitely.
+    if ($postSig -eq $sig) {
+        $script:PublicTunnelsPoolCache[$cacheKey] = @{
+            Signature = $sig
+            State     = (Copy-PublicTunnelsPoolState $poolState)
+        }
+    } else {
+        [void]$script:PublicTunnelsPoolCache.Remove($cacheKey)
     }
     return $poolState
 }
@@ -8100,6 +8663,9 @@ function ConvertTo-SerializedPublicTunnelPoolItem {
         base_url        = $(if ($isBuiltinVal) { '' } elseif ($Item.PSObject.Properties['BaseUrl']) { [string]$Item.BaseUrl } else { [string]$Item.base_url })
         key_file        = $(if ($isBuiltinVal) { '' } elseif ($Item.PSObject.Properties['KeyFile']) { [string]$Item.KeyFile } else { [string]$Item.key_file })
         desired_running = $desiredVal
+        intent_known = [bool](Get-PublicTunnelField $Item 'IntentKnown' (Get-PublicTunnelField $Item 'intent_known' $false))
+        auto_recover = [bool](Get-PublicTunnelField $Item 'AutoRecover' (Get-PublicTunnelField $Item 'auto_recover' $true))
+        operation_version = [long](Get-PublicTunnelField $Item 'OperationVersion' (Get-PublicTunnelField $Item 'operation_version' 0))
     })
 }
 
@@ -8120,7 +8686,9 @@ function Set-PublicTunnelItemDesiredRunning {
         $pool = Get-PublicTunnelsPool -Context $Context
         $serialized = @(foreach ($it in $pool.Items) {
             $ov = if ($it.Id -eq $TunnelId) { $DesiredRunning } else { $null }
-            ConvertTo-SerializedPublicTunnelPoolItem -Item $it -DesiredRunningOverride $ov
+            $row = ConvertTo-SerializedPublicTunnelPoolItem -Item $it -DesiredRunningOverride $ov
+            if ($it.Id -eq $TunnelId) { $row.operation_version = [long]$it.OperationVersion + 1; $row.intent_known = $true }
+            $row
         })
         Write-PublicTunnelsPoolPayload -Context $Context -SelectedByPlatform $pool.SelectedByPlatform -SerializedItems $serialized
     } finally {
@@ -8171,6 +8739,14 @@ function Save-PublicTunnelItem {
                 throw '内置免费临时隧道无需修改配置；如需使用固定域名或 Cloudflare 专线，请新建公网隧道。'
             }
             $savedId = [string]$existing.Id
+            $existingRuntime = Get-PublicTunnelItemRuntimeState -Context $Context -Item $existing
+            $resourceChanged = ($normBaseUrl -ne [string]$existing.BaseUrl) -or ($cleanKey -and $cleanKey -cne [string]$existing.PlainKey) -or ($ClearKey -and $existing.HasKey)
+            if ($resourceChanged) {
+                $editOpLock = Enter-PublicTunnelFileLock -Path (Join-Path $Context.DataRoot "public-tunnel-op-$savedId.lock") -TryOnly
+                if (-not $editOpLock) { throw '此入口正在开启、检查或关闭，请操作完成后再修改地址或凭证。' }
+                $editOpLock.Dispose()
+            }
+            if ($resourceChanged -and ($existingRuntime.MappingState -ne 'closed' -or $existingRuntime.ProcessId -gt 0)) { throw '请先关闭此配置，再修改正在使用的公网地址或凭证；共享入口不会被自动改写。' }
             foreach ($it in $pool.Items) {
                 if ($it.Id -eq $savedId) {
                     $newName = if ($Name -and $Name.Trim()) { $Name.Trim() } else { [string]$it.Name }
@@ -8194,6 +8770,9 @@ function Save-PublicTunnelItem {
                         base_url        = $normBaseUrl
                         key_file        = $keyFile
                         desired_running = [bool]$it.DesiredRunning
+                        intent_known = $true
+                        auto_recover = [bool]$it.AutoRecover
+                        operation_version = [long]$it.OperationVersion + 1
                     }))
                 } else {
                     [void]$serializedList.Add((ConvertTo-SerializedPublicTunnelPoolItem -Item $it))
@@ -8240,6 +8819,7 @@ function Save-PublicTunnelItem {
                 base_url        = $normBaseUrl
                 key_file        = $keyFile
                 desired_running = $false
+                intent_known = $true
             }))
         }
         Write-PublicTunnelsPoolPayload -Context $Context -SelectedByPlatform $pool.SelectedByPlatform -SerializedItems ($serializedList.ToArray())
@@ -8265,7 +8845,7 @@ function Remove-PublicTunnelItem {
     if (-not $target) { throw "找不到要删除的公网隧道 ($cleanId)。" }
     if ($target.IsBuiltin) { throw '内置免费临时隧道不可删除。' }
 
-    [void](Stop-PublicTunnelItem -Context $Context -TunnelId $cleanId -SkipDesiredStateUpdate)
+    [void](Stop-PublicTunnelItem -Context $Context -TunnelId $cleanId)
 
     $lockPath = Join-Path $Context.DataRoot 'public-tunnels.lock'
     $lock = $null
@@ -8368,7 +8948,8 @@ function Read-SharedPublicTunnelLogSnippet {
     $registered = $false
     $stream = $null
     try {
-        $stream = [IO.File]::Open($LogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        $fullLogPath = Resolve-FullPath $LogPath
+        $stream = [IO.File]::Open($fullLogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
         $len = $stream.Length
         if ($len -gt 0) {
             if ($len -gt 8192) {
@@ -8418,15 +8999,48 @@ function Write-PublicTunnelItemRuntimeFile {
     param(
         $Context,
         [string]$TunnelId,
-        [hashtable]$StateData
+        [hashtable]$StateData,
+        [switch]$PhysicalStartResult
     )
+    $writeLock = Enter-PublicTunnelFileLock -Path (Join-Path $Context.DataRoot 'public-tunnels.lock')
+    try {
+    $currentItem = (Get-PublicTunnelsPool -Context $Context).Items | Where-Object { $_.Id -eq $TunnelId } | Select-Object -First 1
+    if ($StateData.ContainsKey('OperationVersion') -and ((-not $currentItem) -or [long]$currentItem.OperationVersion -ne [long]$StateData['OperationVersion'])) {
+        # Late checks are discarded completely. A physical start can finish after Close's lock wait expires.
+        $lateStart = $currentItem -and $PhysicalStartResult -and $StateData.ContainsKey('ResourceKey') -and ($StateData['Running'] -or [int]$StateData['ProcessId'] -gt 0)
+        if (-not $lateStart) { return }
+        Save-PublicTunnelPhysicalRecord -Context $Context -Item $currentItem -StateData $StateData
+        if ($currentItem.DesiredRunning) { return }
+        $StateData.OperationVersion = [long]$currentItem.OperationVersion
+        $StateData.PendingClose = ($currentItem.Mode -ne 'external_url')
+        $StateData.Operation = if ($StateData.PendingClose) { 'stopping' } else { 'idle' }
+        $StateData.OperationKind = 'late-start'
+        $StateData.NextCheckUtc = if ($StateData.PendingClose) { (Get-PublicTunnelUtcNow).ToString('o') } else { '' }
+        $StateData.ErrorReason = if ($StateData.PendingClose) { '旧启动刚完成，正在按已保存的关闭选择回收入口。' } else { '已停止自动检查；此外部入口需要在对应工具中关闭。' }
+    }
+    if ($StateData['OperationKind'] -eq 'check') {
+        $latestRecord = Read-PublicTunnelRuntimeRecord -Context $Context -TunnelId $TunnelId
+        if ($currentItem -and -not $currentItem.DesiredRunning -and (Get-PublicTunnelField $latestRecord 'PendingClose' $false)) { return }
+        $observationStart = ConvertTo-InvariantDateTimeOffset ([string]$StateData['ObservationStartedUtc'])
+        $lifecycleUpdated = ConvertTo-InvariantDateTimeOffset ([string](Get-PublicTunnelField $latestRecord 'LifecycleUpdatedUtc' ''))
+        if ($observationStart -and $lifecycleUpdated -and $lifecycleUpdated -ge $observationStart) { return }
+    }
+    if ($PhysicalStartResult -or $StateData['OperationKind'] -eq 'stop') { $StateData.LifecycleUpdatedUtc = (Get-PublicTunnelUtcNow).ToString('o') }
+    $StateData.SchemaVersion = 2
+    if ($PhysicalStartResult -and -not $StateData.ContainsKey('LocalProbeBlocked')) { $StateData.LocalProbeBlocked = $false }
+    if (-not $StateData.ContainsKey('MappingState')) { $StateData.MappingState = if ($StateData.Running) { 'open' } else { 'closed' } }
+    if (-not $StateData.ContainsKey('AccessState')) { $StateData.AccessState = if ($StateData.HealthPhase -in @('Online','Degraded')) { 'verified' } elseif ($StateData.ErrorReason) { 'unreachable' } else { 'pending' } }
+    if (-not $StateData.ContainsKey('CheckSource')) { $StateData.CheckSource = if ($StateData['Simulated']) { 'simulation' } else { 'local-public-path' } }
+    if ($StateData.AccessState -eq 'verified' -and $StateData.LastCheckedUtc) { $StateData.LastSuccessUtc = $StateData.LastCheckedUtc }
+    if ($currentItem -and $StateData['OperationKind'] -notin @('stop-intent','check') -and ($StateData['Running'] -or [int]$StateData['ProcessId'] -gt 0 -or $StateData.ContainsKey('ResourceKey'))) { Save-PublicTunnelPhysicalRecord -Context $Context -Item $currentItem -StateData $StateData }
     $rtPath = Join-Path $Context.DataRoot "public-tunnel-rt-$TunnelId.json"
-    Write-AtomicConnectionText $rtPath (([pscustomobject]$StateData) | ConvertTo-Json -Depth 5)
+    Write-AtomicConnectionText $rtPath (ConvertTo-Json -InputObject ([pscustomobject]$StateData) -Depth 32)
     $cacheKey = "$($Context.DataRoot)|$TunnelId"
     [void]$script:PublicTunnelItemRtCache.Remove($cacheKey)
+    } finally { $writeLock.Dispose() }
 }
 
-function Get-PublicTunnelItemRuntimeState {
+function Get-PublicTunnelItemRuntimeSnapshot {
     param(
         $Context,
         $Item
@@ -8479,7 +9093,7 @@ function Get-PublicTunnelItemRuntimeState {
 
     $saved = $null
     try {
-        $saved = [IO.File]::ReadAllText($rtPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        $saved = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $rtPath)
     } catch {
         return $defaultRes
     }
@@ -8495,7 +9109,7 @@ function Get-PublicTunnelItemRuntimeState {
     $savedRtt = if ($saved.PSObject.Properties['PublicRttMs'] -and $null -ne $saved.PublicRttMs) { [int]$saved.PublicRttMs } else { 0 }
     $savedErr = if ($saved.PSObject.Properties['ErrorReason'] -and $saved.ErrorReason) { [string]$saved.ErrorReason } else { '' }
     $savedIp = if ($saved.PSObject.Properties['VerifiedIngressIp'] -and $saved.VerifiedIngressIp) { [string]$saved.VerifiedIngressIp } else { '' }
-    $savedChecked = if ($saved.PSObject.Properties['LastCheckedUtc'] -and $saved.LastCheckedUtc) { [string]$saved.LastCheckedUtc } else { '' }
+    $savedChecked = if ($saved.PSObject.Properties['LastCheckedUtc'] -and $saved.LastCheckedUtc) { ConvertTo-IsoDateText $saved.LastCheckedUtc } else { '' }
 
     if ((-not $isSimulated) -and ($mInfo.Mode -in @('quick', 'cloudflare_key')) -and ($savedPid -gt 0)) {
         $proc = Get-Process -Id $savedPid -ErrorAction SilentlyContinue
@@ -8547,6 +9161,8 @@ function Get-PublicTunnelItemRuntimeState {
         $script:PublicTunnelItemRtCache[$cacheKey] = @{
             Sig        = $combinedSig
             StartTicks = $savedTicks
+            Record = $saved
+            RecordSig = $rtSig
             State      = $liveRes
         }
         return $liveRes
@@ -8570,6 +9186,8 @@ function Get-PublicTunnelItemRuntimeState {
     $script:PublicTunnelItemRtCache[$cacheKey] = @{
         Sig        = $combinedSig
         StartTicks = 0L
+        Record = $saved
+        RecordSig = $rtSig
         State      = $staticRes
     }
     return $staticRes
@@ -8585,10 +9203,10 @@ function Invoke-TailscaleCliFast {
         return [pscustomobject]@{ TimedOut = $false; ExitCode = 127; StdOut = ''; StdErr = 'not_found' }
     }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $quotedArgs = ($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { [string]$_ } }) -join ' '
+    $quotedArgs = (@($Arguments | ForEach-Object { ConvertTo-NativeArgument ([string]$_) }) -join ' ')
     if ($TailscaleExe -match '\.(cmd|bat)$') {
         $psi.FileName = 'cmd.exe'
-        $psi.Arguments = '/d /s /c ""' + $TailscaleExe + '" ' + $quotedArgs + '"'
+        $psi.Arguments = '/d /s /c ""' + $TailscaleExe.Replace('"', '') + '"' + $(if ($quotedArgs) { ' ' + $quotedArgs } else { '' }) + '"'
     } else {
         $psi.FileName = $TailscaleExe
         $psi.Arguments = $quotedArgs
@@ -8597,6 +9215,9 @@ function Invoke-TailscaleCliFast {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardOutputEncoding = $utf8NoBom
+    $psi.StandardErrorEncoding = $utf8NoBom
     $proc = $null
     try {
         $proc = [System.Diagnostics.Process]::Start($psi)
@@ -8668,7 +9289,7 @@ function Get-TailscaleOfflineErrorReason {
         if ($prefsRes.StdOut -and $prefsRes.StdOut.Trim()) {
             $prefsTxt = $prefsRes.StdOut.Trim()
             try {
-                $prefsObj = $prefsTxt | ConvertFrom-Json
+                $prefsObj = ConvertFrom-JsonCompat -Json $prefsTxt
                 if ($prefsObj -and $prefsObj.PSObject.Properties['LoggedOut'] -and [bool]$prefsObj.LoggedOut) {
                     $isLoggedOut = $true
                 }
@@ -8705,7 +9326,7 @@ function Find-LocalTailscalePublicUrl {
         $stRes = Invoke-TailscaleCliFast -TailscaleExe $tsExe -Arguments @('status', '--json') -TimeoutMs 1500
         $stObj = $null
         if ($stRes.StdOut -and $stRes.StdOut.Trim()) {
-            try { $stObj = $stRes.StdOut.Trim() | ConvertFrom-Json } catch { $stObj = $null }
+            try { $stObj = ConvertFrom-JsonCompat -Json $stRes.StdOut.Trim() } catch { $stObj = $null }
         }
         $backendState = if ($stObj -and $stObj.PSObject.Properties['BackendState']) { [string]$stObj.BackendState } else { '' }
         if ($backendState -ne 'Running') {
@@ -8798,47 +9419,64 @@ function Start-PublicTunnelItem {
 
     if (-not $SkipDesiredStateUpdate) {
         Set-PublicTunnelItemDesiredRunning -Context $Context -TunnelId $cleanId -DesiredRunning $true
+        $item = (Get-PublicTunnelsPool -Context $Context).Items | Where-Object { $_.Id -eq $cleanId } | Select-Object -First 1
     }
 
+    $resourceKey = Get-PublicTunnelResourceKey $item
+    $resourceLock = $null
+    $lifecycleLock = $null
+    $operationVersion = [long]$item.OperationVersion
     $opLockPath = Join-Path $Context.DataRoot "public-tunnel-op-$cleanId.lock"
-    $opLock = $null
-    $lockDeadline = [DateTime]::UtcNow.AddSeconds(5)
-    while (-not $opLock) {
-        try { $opLock = [IO.File]::Open($opLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
-        catch { if ([DateTime]::UtcNow -gt $lockDeadline) { throw '该公网隧道正在操作中，请稍后重试。' }; Start-Sleep -Milliseconds 40 }
-    }
+    $opLock = Enter-PublicTunnelFileLock -Path $opLockPath
 
     try {
+        $lifecycleLock = Enter-PublicTunnelFileLock -Path (Join-Path $Context.DataRoot 'public-tunnel-lifecycle.lock')
+        $resourceLock = Enter-PublicTunnelFileLock -Path (Join-Path $Context.DataRoot "public-tunnel-resource-$resourceKey.lock")
+        $latestItem = (Get-PublicTunnelsPool -Context $Context).Items | Where-Object { $_.Id -eq $cleanId } | Select-Object -First 1
+        if ((-not $latestItem) -or (-not $latestItem.DesiredRunning) -or [long]$latestItem.OperationVersion -ne $operationVersion -or ($SkipDesiredStateUpdate -and (-not $latestItem.AutoRecover))) {
+            if ($latestItem) { return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $latestItem) }
+            throw '该公网隧道已删除或操作已被新的选择取消。'
+        }
+        $item = $latestItem
+        Assert-PublicTunnelResourceCompatible -Context $Context -Item $item -Port $Port
         $isIsolatedCtx = [bool]($Context -and ($Context.Isolated -or ([string]$Context.DataRoot -match 'connection-test-')))
         $hasEdgeOverride = ($script:PublicMcpEdgeProbeOverride -is [scriptblock])
 
-        # Stop ONLY this item's existing process if it was already running
+        $ownState = Get-PublicTunnelItemRuntimeState -Context $Context -Item $item
+        if ($ownState.PendingClose) {
+            $resumed = Copy-PublicTunnelRuntimeData (Read-PublicTunnelRuntimeRecord -Context $Context -TunnelId $cleanId)
+            $resumed.OperationVersion=$operationVersion; $resumed.PendingClose=$false; $resumed.Operation='idle'; $resumed.OperationKind='start'
+            $resumed.ErrorReason=''; $resumed.NextCheckUtc=''
+            Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData $resumed
+            $ownState = Get-PublicTunnelItemRuntimeState -Context $Context -Item $item
+        }
+        if ($ownState.Running -and $item.Mode -in @('quick','cloudflare_key')) { return $ownState }
+        $reusable = Get-PublicTunnelReusableProcess -Context $Context -Item $item -Port $Port
+        if ($reusable) {
+            $copy = Copy-PublicTunnelRuntimeData $reusable
+            $copy.TunnelId = $cleanId
+            $copy.ModeLabel = $item.ModeLabel
+            $copy.ResourceKey = $resourceKey
+            $copy.OperationVersion = $operationVersion
+            $copy.OperationKind = 'start'; $copy.PendingClose = $false
+            $copy.EffectiveUrl = if ($item.BaseUrl) { $item.BaseUrl } else { [string]$reusable.EffectiveUrl }
+            $copy.Running = $true; $copy.MappingState = 'open'; $copy.AccessState = 'pending'; $copy.HealthPhase = 'Connecting'
+            $copy.Operation = 'idle'; $copy.ErrorReason = ''; $copy.LastCheckedUtc = ''; $copy.CheckSource = ''
+            Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData $copy
+            return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
+        }
+        # An owned stale process may be replaced only after resource ownership was checked.
         $prevRt = Get-PublicTunnelItemRuntimeState -Context $Context -Item $item
+        if ($prevRt.Running -and $prevRt.Mode -in @('quick','cloudflare_key') -and $prevRt.EffectiveUrl -and ($item.Mode -eq 'quick' -or $prevRt.EffectiveUrl -eq $item.BaseUrl)) { return $prevRt }
         if ($prevRt.ProcessId -gt 0) {
-            Stop-Process -Id $prevRt.ProcessId -Force -ErrorAction SilentlyContinue
+            $previousRecord = Read-PublicTunnelRuntimeRecord -Context $Context -TunnelId $cleanId
+            Stop-PublicTunnelOwnedProcess -ProcessId $prevRt.ProcessId -StartTicks ([long](Get-PublicTunnelField $previousRecord 'StartTicks' 0))
         }
 
         $fixedUrl = if ($item.BaseUrl -and ([string]$item.BaseUrl).Trim()) { ConvertTo-PublicMcpUrl ([string]$item.BaseUrl) } else { '' }
         $cleanKey = if ($item.PlainKey -and ([string]$item.PlainKey).Trim()) { ([string]$item.PlainKey).Trim() } else { '' }
         $mInfo = Resolve-PublicTunnelItemMode -BaseUrl $fixedUrl -HasKey ([bool]($cleanKey.Length -gt 0))
         $mode = $mInfo.Mode
-
-        # Exception: if starting a tailscale item while another tailscale item was active, they share the machine's single Tailscale Funnel
-        if ($mode -eq 'tailscale') {
-            foreach ($otherIt in @($pool.Items)) {
-                if ($otherIt.Id -ne $cleanId -and $otherIt.Mode -eq 'tailscale') {
-                    $otherRt = Get-PublicTunnelItemRuntimeState -Context $Context -Item $otherIt
-                    if ($otherRt.Running -or $otherIt.DesiredRunning) {
-                        Set-PublicTunnelItemDesiredRunning -Context $Context -TunnelId $otherIt.Id -DesiredRunning $false
-                        $otherRtPath = Join-Path $Context.DataRoot "public-tunnel-rt-$($otherIt.Id).json"
-                        if (Test-Path -LiteralPath $otherRtPath) {
-                            Remove-Item -LiteralPath $otherRtPath -Force -ErrorAction SilentlyContinue
-                        }
-                        [void]$script:PublicTunnelItemRtCache.Remove("$($Context.DataRoot)|$($otherIt.Id)")
-                    }
-                }
-            }
-        }
 
         # Ensure local Shield (:8766) is open during real non-isolated runs
         if ((-not $isIsolatedCtx) -and (-not $ClientPath) -and (-not $TailscalePath)) {
@@ -8858,7 +9496,10 @@ function Start-PublicTunnelItem {
                 $slug = ($cleanId -replace '[^a-zA-Z0-9-]', '-').Trim('-').ToLowerInvariant()
                 if (-not $slug) { $slug = 'quick' }
                 $simUrl = "https://sim-$slug.trycloudflare.com/mcp"
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId          = $cleanId
                     Mode              = 'quick'
                     ModeLabel         = '免费临时隧道'
@@ -8876,12 +9517,15 @@ function Start-PublicTunnelItem {
                     VerifiedIngressIp = '203.0.113.10'
                     LastCheckedUtc    = $nowIso
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
             $cfExe = Resolve-CloudflaredClientPath -ClientPath $ClientPath -Context $Context
             if (-not $cfExe) {
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId       = $cleanId
                     Mode           = 'quick'
                     ModeLabel      = '免费临时隧道'
@@ -8897,11 +9541,12 @@ function Start-PublicTunnelItem {
                     ErrorReason    = '免费临时隧道连接超时，请检查本机网络或代理设置'
                     LastCheckedUtc = $nowIso
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
             $logPath = Join-Path $Context.DataRoot "public-tunnel-$cleanId.log"
-            [IO.File]::WriteAllText($logPath, '', (New-Object Text.UTF8Encoding($false)))
+            Write-Utf8File -Path $logPath -Text ''
+            $quotedLogPath = ConvertTo-NativeArgument $logPath
             $psi = New-Object Diagnostics.ProcessStartInfo
             $psi.FileName = $cfExe
             $psi.UseShellExecute = $false
@@ -8913,7 +9558,7 @@ function Start-PublicTunnelItem {
                 else { [void]$psi.EnvironmentVariables.Remove($envKey) }
             }
             $psi.EnvironmentVariables['TUNNEL_LOGFILE'] = $logPath
-            $psi.Arguments = 'tunnel --no-autoupdate --protocol http2 --no-chunked-encoding --logfile "' + $logPath + '" --url http://127.0.0.1:' + $Port
+            $psi.Arguments = 'tunnel --no-autoupdate --protocol http2 --no-chunked-encoding --logfile ' + $quotedLogPath + ' --url http://127.0.0.1:' + $Port
 
             $proc = [Diagnostics.Process]::Start($psi)
             $procTicks = $proc.StartTime.ToUniversalTime().Ticks
@@ -8933,14 +9578,18 @@ function Start-PublicTunnelItem {
             }
 
             if ($discoveredUrl -and (-not $registeredOk) -and (-not $proc.HasExited)) {
-                $probeQuick = Test-PublicMcpEdgeHealth -Url $discoveredUrl -Context $Context -TimeoutMs 1500
+                $probeQuick = Invoke-PublicTunnelSharedProbe -Url $discoveredUrl -Context $Context -TimeoutMs 1500
                 if ($probeQuick -and $probeQuick.Reachable) {
                     $registeredOk = $true
                 }
             }
 
             if ($registeredOk -and $discoveredUrl -and (-not $proc.HasExited)) {
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                $quickNow = Get-PublicTunnelUtcNow
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId       = $cleanId
                     Mode           = 'quick'
                     ModeLabel      = '免费临时隧道'
@@ -8954,15 +9603,20 @@ function Start-PublicTunnelItem {
                     HealthPhase    = 'Online'
                     PublicRttMs    = 0
                     ErrorReason    = ''
-                    LastCheckedUtc = [DateTime]::UtcNow.ToString('o')
+                    LocalProbeBlocked = $false
+                    LastCheckedUtc = $quickNow.ToString('o')
+                    NextCheckUtc   = $quickNow.AddSeconds(60).ToString('o')
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
             if (-not $proc.HasExited) {
                 try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
             }
-            Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+            Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                 TunnelId       = $cleanId
                 Mode           = 'quick'
                 ModeLabel      = '免费临时隧道'
@@ -8978,13 +9632,16 @@ function Start-PublicTunnelItem {
                 ErrorReason    = '免费临时隧道连接超时，请检查本机网络或代理设置'
                 LastCheckedUtc = [DateTime]::UtcNow.ToString('o')
             }
-            return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+            return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
         }
 
         # Case 2: ($cleanKey is non-empty) -> Mode 'cloudflare_key' ('Cloudflare 专线')
         if ($mode -eq 'cloudflare_key') {
             if (-not $fixedUrl) {
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId       = $cleanId
                     Mode           = 'cloudflare_key'
                     ModeLabel      = 'Cloudflare 专线'
@@ -9000,11 +9657,14 @@ function Start-PublicTunnelItem {
                     ErrorReason    = '请先在编辑中填写该隧道对应的公网网址，以便生成连接地址'
                     LastCheckedUtc = $nowIso
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
             if ($isIsolatedCtx -and (-not $ClientPath)) {
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId          = $cleanId
                     Mode              = 'cloudflare_key'
                     ModeLabel         = 'Cloudflare 专线'
@@ -9022,12 +9682,15 @@ function Start-PublicTunnelItem {
                     VerifiedIngressIp = '203.0.113.10'
                     LastCheckedUtc    = $nowIso
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
             $cfExe = Resolve-CloudflaredClientPath -ClientPath $ClientPath -Context $Context
             if (-not $cfExe) {
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId       = $cleanId
                     Mode           = 'cloudflare_key'
                     ModeLabel      = 'Cloudflare 专线'
@@ -9043,11 +9706,13 @@ function Start-PublicTunnelItem {
                     ErrorReason    = '隧道启动凭证 Key 无效，或无法连接 Cloudflare 服务器'
                     LastCheckedUtc = $nowIso
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
             $logPath = Join-Path $Context.DataRoot "public-tunnel-$cleanId.log"
-            [IO.File]::WriteAllText($logPath, '', (New-Object Text.UTF8Encoding($false)))
+            Write-Utf8File -Path $logPath -Text ''
+            $quotedLogPath = ConvertTo-NativeArgument $logPath
+            $quotedCleanKey = ConvertTo-NativeArgument $cleanKey
             $psi = New-Object Diagnostics.ProcessStartInfo
             $psi.FileName = $cfExe
             $psi.UseShellExecute = $false
@@ -9060,7 +9725,7 @@ function Start-PublicTunnelItem {
             }
             $psi.EnvironmentVariables['TUNNEL_LOGFILE'] = $logPath
             $psi.EnvironmentVariables['TUNNEL_TOKEN'] = $cleanKey
-            $psi.Arguments = 'tunnel --no-autoupdate --protocol http2 --no-chunked-encoding --logfile "' + $logPath + '" run --token "' + $cleanKey + '"'
+            $psi.Arguments = 'tunnel --no-autoupdate --protocol http2 --no-chunked-encoding --logfile ' + $quotedLogPath + ' run --token ' + $quotedCleanKey
 
             $proc = [Diagnostics.Process]::Start($psi)
             $procTicks = $proc.StartTime.ToUniversalTime().Ticks
@@ -9078,7 +9743,11 @@ function Start-PublicTunnelItem {
             }
 
             if ($registeredOk -and (-not $proc.HasExited)) {
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                $cfNow = Get-PublicTunnelUtcNow
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId       = $cleanId
                     Mode           = 'cloudflare_key'
                     ModeLabel      = 'Cloudflare 专线'
@@ -9092,15 +9761,20 @@ function Start-PublicTunnelItem {
                     HealthPhase    = 'Online'
                     PublicRttMs    = 0
                     ErrorReason    = ''
-                    LastCheckedUtc = [DateTime]::UtcNow.ToString('o')
+                    LocalProbeBlocked = $false
+                    LastCheckedUtc = $cfNow.ToString('o')
+                    NextCheckUtc   = $cfNow.AddSeconds(60).ToString('o')
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
             if (-not $proc.HasExited) {
                 try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
             }
-            Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+            Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                 TunnelId       = $cleanId
                 Mode           = 'cloudflare_key'
                 ModeLabel      = 'Cloudflare 专线'
@@ -9116,13 +9790,16 @@ function Start-PublicTunnelItem {
                 ErrorReason    = '隧道启动凭证 Key 无效，或无法连接 Cloudflare 服务器'
                 LastCheckedUtc = [DateTime]::UtcNow.ToString('o')
             }
-            return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+            return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
         }
 
         # Case 3: ($fixedUrl host ends with .ts.net && !$cleanKey) -> Mode 'tailscale' ('Tailscale')
         if ($mode -eq 'tailscale') {
             if ($isIsolatedCtx -and (-not $TailscalePath) -and ($null -eq $script:TailscaleClientPathOverride) -and (-not $hasEdgeOverride)) {
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId          = $cleanId
                     Mode              = 'tailscale'
                     ModeLabel         = 'Tailscale'
@@ -9140,12 +9817,15 @@ function Start-PublicTunnelItem {
                     VerifiedIngressIp = '203.0.113.10'
                     LastCheckedUtc    = $nowIso
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
             $tsExe = Resolve-TailscaleClientPath -TailscalePath $TailscalePath -Context $Context
             if (-not $tsExe) {
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId       = $cleanId
                     Mode           = 'tailscale'
                     ModeLabel      = 'Tailscale'
@@ -9161,18 +9841,45 @@ function Start-PublicTunnelItem {
                     ErrorReason    = '本机未安装 Tailscale 客户端'
                     LastCheckedUtc = $nowIso
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
+            }
+
+            $mappingAlready = Get-TailscaleMappingObservation -Context $Context -Url $fixedUrl -Port $Port -TailscalePath $tsExe
+            if ($mappingAlready.Conflict) { throw $mappingAlready.ErrorReason }
+            if ($mappingAlready.Open -and $mappingAlready.TargetCorrect) {
+                $edgeAlready = Invoke-PublicTunnelSharedProbe -Context $Context -Url $fixedUrl -TimeoutMs 11000 -Force:([bool]($prevRt.AccessState -eq 'unreachable' -and -not $SkipDesiredStateUpdate))
+                $deferredAlready = [bool](Get-PublicTunnelField $edgeAlready 'Deferred' $false)
+                $tsAlreadyNow = Get-PublicTunnelUtcNow
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey=$resourceKey; OperationVersion=$operationVersion; OperationKind='start'; PendingClose=$false
+                    TunnelId=$cleanId; Mode='tailscale'; ModeLabel='Tailscale'; ProcessId=0; StartTicks=0
+                    TailscalePath=$tsExe; FixedUrl=$fixedUrl; EffectiveUrl=$fixedUrl; Port=$Port
+                    Running=$true; MappingState='open'; MappingCheckedUtc=$mappingAlready.CheckedUtc
+                    AccessState=$(if($deferredAlready){'pending'}elseif($edgeAlready.Reachable){'verified'}else{'unreachable'})
+                    HealthPhase=[string]$edgeAlready.Phase; PublicRttMs=[int]$edgeAlready.PublicRttMs
+                    ErrorReason=''
+                    LocalProbeBlocked=(-not $deferredAlready -and -not [bool]$edgeAlready.Reachable)
+                    VerifiedIngressIp=[string]$edgeAlready.IngressIp
+                    LastCheckedUtc=[string](Get-PublicTunnelField $edgeAlready 'LastCheckedUtc' $tsAlreadyNow.ToString('o'))
+                    LastSuccessUtc=[string](Get-PublicTunnelField $edgeAlready 'LastSuccessUtc' '')
+                    CheckSource=[string](Get-PublicTunnelField $edgeAlready 'CheckSource' '')
+                    NextCheckUtc=$tsAlreadyNow.AddSeconds(60).ToString('o')
+                }
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
             $stRes = Invoke-TailscaleCliFast -TailscaleExe $tsExe -Arguments @('status', '--json') -TimeoutMs 1500
             $stObj = $null
             if ($stRes.StdOut -and $stRes.StdOut.Trim()) {
-                try { $stObj = $stRes.StdOut.Trim() | ConvertFrom-Json } catch { $stObj = $null }
+                try { $stObj = ConvertFrom-JsonCompat -Json $stRes.StdOut.Trim() } catch { $stObj = $null }
             }
             $backendState = if ($stObj -and $stObj.PSObject.Properties['BackendState']) { [string]$stObj.BackendState } else { '' }
             if ($backendState -ne 'Running') {
                 $tsErr = Get-TailscaleOfflineErrorReason -TailscaleExe $tsExe -StatusObj $stObj
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId       = $cleanId
                     Mode           = 'tailscale'
                     ModeLabel      = 'Tailscale'
@@ -9188,12 +9895,32 @@ function Start-PublicTunnelItem {
                     ErrorReason    = $tsErr
                     LastCheckedUtc = [DateTime]::UtcNow.ToString('o')
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
-            $funRes = Invoke-TailscaleCliFast -TailscaleExe $tsExe -Arguments @('funnel', '--bg', "$Port") -TimeoutMs 3500
-            if ($funRes.TimedOut -or ($funRes.ExitCode -ne 0)) {
+            $mappingBefore = Get-TailscaleMappingObservation -Context $Context -Url $fixedUrl -Port $Port -TailscalePath $tsExe
+            if (-not $mappingBefore.Known) {
                 Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                    TunnelId=$cleanId; Mode='tailscale'; ModeLabel='Tailscale'; OperationVersion=$operationVersion
+                    OperationKind='check'; ObservationStartedUtc=$nowIso; PendingClose=$false; Operation='idle'
+                    TailscalePath=$tsExe; EffectiveUrl=$fixedUrl; Port=$Port; ProcessId=0; StartTicks=0
+                    Running=$false; MappingState='unknown'; AccessState='pending'; HealthPhase='Fault'; LastCheckedUtc=''
+                    MappingCheckedUtc=$mappingBefore.CheckedUtc; ErrorReason='无法核实当前 Tailscale 映射归属，未执行开启，请重新检查。'
+                    NextCheckUtc=(Get-PublicTunnelUtcNow).AddSeconds(300).ToString('o')
+                }
+                throw '无法核实当前 Tailscale 映射归属，未执行开启，请重新检查。'
+            }
+            if ($mappingBefore.Conflict -or ($mappingBefore.Open -and (-not $mappingBefore.TargetCorrect))) { throw $mappingBefore.ErrorReason }
+            $funRes = if ($mappingBefore.Open -and $mappingBefore.TargetCorrect) {
+                [pscustomobject]@{ TimedOut = $false; ExitCode = 0 }
+            } else {
+                Invoke-TailscaleCliFast -TailscaleExe $tsExe -Arguments @('funnel', '--bg', "$Port") -TimeoutMs 3500
+            }
+            if ($funRes.TimedOut -or ($funRes.ExitCode -ne 0)) {
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId       = $cleanId
                     Mode           = 'tailscale'
                     ModeLabel      = 'Tailscale'
@@ -9209,13 +9936,17 @@ function Start-PublicTunnelItem {
                     ErrorReason    = 'Tailscale 尚未开启公网 Funnel 权限，请在 Tailscale 网页后台 DNS 页面开启 HTTPS 与 Funnel'
                     LastCheckedUtc = [DateTime]::UtcNow.ToString('o')
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
-            $edge = Test-PublicMcpEdgeHealth -Url $fixedUrl -Context $Context -TimeoutMs 8000
+            $edge = Invoke-PublicTunnelSharedProbe -Url $fixedUrl -Context $Context -TimeoutMs 11000 -Force:([bool]($prevRt.AccessState -eq 'unreachable' -and -not $SkipDesiredStateUpdate))
+            $tsNow = Get-PublicTunnelUtcNow
             if ($edge -and $edge.Reachable) {
                 $phase = if ($edge.Phase -eq 'Degraded') { 'Degraded' } else { 'Online' }
-                Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+                Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                     TunnelId          = $cleanId
                     Mode              = 'tailscale'
                     ModeLabel         = 'Tailscale'
@@ -9230,13 +9961,18 @@ function Start-PublicTunnelItem {
                     HealthPhase       = $phase
                     PublicRttMs       = [int]$edge.PublicRttMs
                     ErrorReason       = ''
+                    LocalProbeBlocked = $false
                     VerifiedIngressIp = [string]$edge.IngressIp
-                    LastCheckedUtc    = [DateTime]::UtcNow.ToString('o')
+                    LastCheckedUtc    = $tsNow.ToString('o')
+                    NextCheckUtc      = $tsNow.AddSeconds(60).ToString('o')
                 }
-                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+                return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
             }
 
-            Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+            Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                 TunnelId       = $cleanId
                 Mode           = 'tailscale'
                 ModeLabel      = 'Tailscale'
@@ -9246,21 +9982,29 @@ function Start-PublicTunnelItem {
                 FixedUrl       = $fixedUrl
                 EffectiveUrl   = $fixedUrl
                 Port           = $Port
-                Running        = $false
-                Status         = '连接失败'
+                Running        = $true
+                MappingState   = 'open'
+                AccessState    = 'unreachable'
+                Status         = '已开启 · 待外部访问验证'
                 HealthPhase    = 'Fault'
                 PublicRttMs    = 0
-                ErrorReason    = 'Tailscale 公网映射已开启，但外部网络暂无法连通该域名'
-                LastCheckedUtc = [DateTime]::UtcNow.ToString('o')
+                ErrorReason    = ''
+                LocalProbeBlocked = $true
+                LastCheckedUtc = $tsNow.ToString('o')
+                NextCheckUtc   = $tsNow.AddSeconds(60).ToString('o')
             }
-            return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+            return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
         }
 
         # Case 4: ($fixedUrl non-.ts.net && !$cleanKey) -> Mode 'external_url' ('外部公网隧道')
-        $edgeExt = Test-PublicMcpEdgeHealth -Url $fixedUrl -Context $Context -TimeoutMs 8000
+        $edgeExt = Invoke-PublicTunnelSharedProbe -Url $fixedUrl -Context $Context -TimeoutMs 11000 -Force:([bool]($prevRt.AccessState -eq 'unreachable' -and -not $SkipDesiredStateUpdate))
+        $extNow = Get-PublicTunnelUtcNow
         if ($edgeExt -and $edgeExt.Reachable) {
             $extPhase = if ($edgeExt.Phase -eq 'Degraded') { 'Degraded' } else { 'Online' }
-            Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+            Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
                 TunnelId          = $cleanId
                 Mode              = 'external_url'
                 ModeLabel         = '外部公网隧道'
@@ -9274,13 +10018,18 @@ function Start-PublicTunnelItem {
                 HealthPhase       = $extPhase
                 PublicRttMs       = [int]$edgeExt.PublicRttMs
                 ErrorReason       = ''
+                LocalProbeBlocked = $false
                 VerifiedIngressIp = [string]$edgeExt.IngressIp
-                LastCheckedUtc    = [DateTime]::UtcNow.ToString('o')
+                LastCheckedUtc    = $extNow.ToString('o')
+                NextCheckUtc      = $extNow.AddSeconds(1800).ToString('o')
             }
-            return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+            return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
         }
 
-        Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $cleanId -StateData @{
+        Write-PublicTunnelItemRuntimeFile -PhysicalStartResult -Context $Context -TunnelId $cleanId -StateData @{
+                    ResourceKey = $resourceKey
+                    OperationVersion = $operationVersion
+                    OperationKind = 'start'; PendingClose = $false
             TunnelId       = $cleanId
             Mode           = 'external_url'
             ModeLabel      = '外部公网隧道'
@@ -9294,69 +10043,20 @@ function Start-PublicTunnelItem {
             HealthPhase    = 'Fault'
             PublicRttMs    = 0
             ErrorReason    = '该公网网址当前无法连通本机工作台，请确认外部隧道工具已开启并指向 127.0.0.1:8766'
-            LastCheckedUtc = [DateTime]::UtcNow.ToString('o')
+            LastCheckedUtc = $extNow.ToString('o')
+            NextCheckUtc   = $extNow.AddSeconds(1800).ToString('o')
         }
-        return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item)
+        return (Get-PublicTunnelItemRuntimeState -Context $Context -Item $item -RefreshIntent)
     } finally {
+        if ($resourceLock) { $resourceLock.Dispose() }
+        if ($lifecycleLock) { $lifecycleLock.Dispose() }
         if ($opLock) { $opLock.Dispose() }
     }
 }
 
 function Stop-PublicTunnelItem {
-    param(
-        $Context,
-        [string]$TunnelId,
-        [string]$TailscalePath = '',
-        [switch]$SkipDesiredStateUpdate
-    )
-    $cleanId = if ($TunnelId) { $TunnelId.Trim() } else { '' }
-    if (-not $cleanId) { return }
-    [IO.Directory]::CreateDirectory($Context.DataRoot) | Out-Null
-
-    if (-not $SkipDesiredStateUpdate) {
-        Set-PublicTunnelItemDesiredRunning -Context $Context -TunnelId $cleanId -DesiredRunning $false
-    }
-
-    $opLockPath = Join-Path $Context.DataRoot "public-tunnel-op-$cleanId.lock"
-    $opLock = $null
-    $lockDeadline = [DateTime]::UtcNow.AddSeconds(5)
-    while (-not $opLock) {
-        try { $opLock = [IO.File]::Open($opLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
-        catch { if ([DateTime]::UtcNow -gt $lockDeadline) { break }; Start-Sleep -Milliseconds 40 }
-    }
-    try {
-        $pool = Get-PublicTunnelsPool -Context $Context
-        $item = $pool.Items | Where-Object { $_.Id -eq $cleanId } | Select-Object -First 1
-        $rtPath = Join-Path $Context.DataRoot "public-tunnel-rt-$cleanId.json"
-        $saved = $null
-        if (Test-Path -LiteralPath $rtPath) {
-            try { $saved = [IO.File]::ReadAllText($rtPath, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $saved = $null }
-        }
-        if ($item) {
-            $curRt = Get-PublicTunnelItemRuntimeState -Context $Context -Item $item
-            if ($curRt.ProcessId -gt 0) {
-                Stop-Process -Id $curRt.ProcessId -Force -ErrorAction SilentlyContinue
-            }
-        } elseif ($saved -and $saved.PSObject.Properties['ProcessId'] -and [int]$saved.ProcessId -gt 0) {
-            Stop-Process -Id ([int]$saved.ProcessId) -Force -ErrorAction SilentlyContinue
-        }
-
-        $itemMode = if ($item) { [string]$item.Mode } elseif ($saved -and $saved.PSObject.Properties['Mode']) { [string]$saved.Mode } else { '' }
-        if ($itemMode -eq 'tailscale') {
-            $savedTsPath = if ($TailscalePath) { $TailscalePath } elseif ($saved -and $saved.PSObject.Properties['TailscalePath']) { [string]$saved.TailscalePath } else { '' }
-            $tsExe = Resolve-TailscaleClientPath -TailscalePath $savedTsPath -Context $Context
-            if ($tsExe) {
-                [void](Invoke-TailscaleCliFast -TailscaleExe $tsExe -Arguments @('funnel', '--https=443', 'off') -TimeoutMs 2500)
-            }
-        }
-
-        if (Test-Path -LiteralPath $rtPath) {
-            Remove-Item -LiteralPath $rtPath -Force -ErrorAction SilentlyContinue
-        }
-        [void]$script:PublicTunnelItemRtCache.Remove("$($Context.DataRoot)|$cleanId")
-    } finally {
-        if ($opLock) { $opLock.Dispose() }
-    }
+    param($Context, [string]$TunnelId, [string]$TailscalePath = '', [switch]$SkipDesiredStateUpdate)
+    [void](Invoke-PublicTunnelStop -Context $Context -TunnelId $TunnelId -TailscalePath $TailscalePath -SkipDesiredStateUpdate:$SkipDesiredStateUpdate)
 }
 
 function Stop-AllPublicTunnelItems {
@@ -9368,7 +10068,7 @@ function Stop-AllPublicTunnelItems {
     foreach ($it in @($pool.Items)) {
         $rt = Get-PublicTunnelItemRuntimeState -Context $Context -Item $it
         if ($rt.Running -or $rt.ProcessId -gt 0 -or ((-not $PreserveDesiredState) -and $it.DesiredRunning)) {
-            Stop-PublicTunnelItem -Context $Context -TunnelId $it.Id -SkipDesiredStateUpdate:$PreserveDesiredState
+            [void](Invoke-PublicTunnelStop -Context $Context -TunnelId $it.Id -SkipDesiredStateUpdate:$PreserveDesiredState -StopSharedResource:$PreserveDesiredState)
         }
     }
 }
@@ -9391,37 +10091,8 @@ function Get-PublicTunnelItemsWithRuntime {
     $resultList = New-Object 'System.Collections.Generic.List[object]'
     foreach ($it in @($pool.Items)) {
         $rt = Get-PublicTunnelItemRuntimeState -Context $Context -Item $it
-        if ($DeepPublicProbe -and (-not $Context.Isolated) -and $rt.Running -and $rt.EffectiveUrl -and ($rt.Mode -in @('tailscale', 'external_url'))) {
-            $checkedDto = [DateTimeOffset]::MinValue
-            $isFresh = ($rt.LastCheckedUtc -and [DateTimeOffset]::TryParse([string]$rt.LastCheckedUtc, [ref]$checkedDto) -and (([DateTimeOffset]::UtcNow - $checkedDto).TotalSeconds -lt 15.0))
-            if (-not $isFresh) {
-                try {
-                    $edge = Test-PublicMcpEdgeHealth -Url ([string]$rt.EffectiveUrl) -Context $Context -TimeoutMs 8000
-                    if ($edge) {
-                        $newRunning = [bool]$edge.Reachable
-                        $newPhase = if (-not $newRunning) { 'Fault' } elseif ($edge.Phase -eq 'Degraded') { 'Degraded' } else { 'Online' }
-                        $newStatus = if ($newRunning) { '运行中' } else { '连接失败' }
-                        $newErr = if ($newRunning) { '' } elseif ($rt.Mode -eq 'tailscale') { 'Tailscale 公网映射已开启，但外部网络暂无法连通该域名' } else { '该公网网址当前无法连通本机工作台，请确认外部隧道工具已开启并指向 127.0.0.1:8766' }
-                        Write-PublicTunnelItemRuntimeFile -Context $Context -TunnelId $it.Id -StateData @{
-                            TunnelId          = $it.Id
-                            Mode              = $rt.Mode
-                            ModeLabel         = $rt.ModeLabel
-                            ProcessId         = 0
-                            StartTicks        = 0
-                            FixedUrl          = [string]$it.BaseUrl
-                            EffectiveUrl      = [string]$rt.EffectiveUrl
-                            Running           = $newRunning
-                            Status            = $newStatus
-                            HealthPhase       = $newPhase
-                            PublicRttMs       = [int]$edge.PublicRttMs
-                            ErrorReason       = $newErr
-                            VerifiedIngressIp = [string]$edge.IngressIp
-                            LastCheckedUtc    = [DateTime]::UtcNow.ToString('o')
-                        }
-                        $rt = Get-PublicTunnelItemRuntimeState -Context $Context -Item $it
-                    }
-                } catch { }
-            }
+        if ($DeepPublicProbe -and $it.DesiredRunning) {
+            $rt = Update-PublicTunnelObservation -Context $Context -Item $it -Probe
         }
 
         $usedPlats = New-Object 'System.Collections.Generic.List[string]'
@@ -9449,6 +10120,21 @@ function Get-PublicTunnelItemsWithRuntime {
             ErrorReason     = [string]$rt.ErrorReason
             ProcessId       = [int]$rt.ProcessId
             UsedByPlatforms = [string[]]@($usedPlats.ToArray())
+            DesiredRunning  = [bool]$rt.DesiredRunning
+            AutoRecover     = [bool]$rt.AutoRecover
+            MappingState    = [string]$rt.MappingState
+            AccessState     = [string]$rt.AccessState
+            Operation       = [string]$rt.Operation
+            OperationVersion = [long]$rt.OperationVersion
+            LastCheckedUtc  = [string]$rt.LastCheckedUtc
+            LastSuccessUtc  = [string]$rt.LastSuccessUtc
+            CheckSource     = [string]$rt.CheckSource
+            MappingCheckedUtc = [string]$rt.MappingCheckedUtc
+            NextCheckUtc    = [string]$rt.NextCheckUtc
+            CanStop         = [bool]$rt.CanStop
+            SharedInUse     = [bool]$rt.SharedInUse
+            IsStale         = [bool]$rt.IsStale
+            LocalProbeBlocked = [bool]$rt.LocalProbeBlocked
         }))
     }
 
@@ -9460,5 +10146,7 @@ function Get-PublicTunnelItemsWithRuntime {
         PublicTunnels      = [object[]]@($resultList.ToArray())
     }
 }
+
+. (Join-Path $PSScriptRoot 'PublicTunnelReliability.ps1')
 
 Export-ModuleMember -Function *-* -Alias *

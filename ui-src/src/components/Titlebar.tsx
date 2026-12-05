@@ -1,6 +1,7 @@
 import type { HostInfraBundle, PlatformId } from '../types/contracts';
 import { hostRpc, resolveBoundPublicTunnel } from '../services/hostBridge';
 import { normalizePlatformId } from '../utils/formatters';
+import { describePublicTunnel } from '../utils/publicTunnel';
 
 export type TunnelHubTab = 'chatgpt' | 'gemini' | 'claude' | 'add';
 
@@ -108,22 +109,23 @@ export function Titlebar({
 
     const platName = plat === 'gemini' ? 'Gemini' : 'Claude';
     const { boundTun } = resolveBoundPublicTunnel(infra, plat);
-    const pubRunning = Boolean(boundTun?.Running);
-    const phase = (boundTun?.HealthPhase || '').toLowerCase();
-    const dotColor = !pubRunning
+    const pubState = boundTun ? describePublicTunnel(boundTun) : null;
+    const dotColor = !pubState
       ? '#A1A1AA'
-      : phase === 'fault'
-        ? '#DC2626'
-        : phase === 'degraded' || phase === 'connecting'
+      : pubState.tone === 'ok'
+        ? '#16A34A'
+        : pubState.tone === 'warn'
           ? '#D97706'
-          : '#16A34A';
+          : pubState.tone === 'fault'
+            ? '#DC2626'
+            : '#A1A1AA';
 
     const capsuleLabel = `${platName} · ${boundTun?.Name || '免费临时隧道'} ▾`;
     const rttMs = Math.round(Number(boundTun?.PublicRttMs) || 0);
-    const pubRttTip = pubRunning
-      ? rttMs > 0
-        ? `运行中 (${rttMs}ms)`
-        : '公网隧道运行中'
+    const pubRttTip = pubState
+      ? pubState.isOpen && pubState.tone === 'ok' && rttMs > 0
+        ? `${pubState.text} (${rttMs}ms)`
+        : pubState.text
       : '公网隧道未启动';
 
     return (

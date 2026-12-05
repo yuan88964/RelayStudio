@@ -7,9 +7,10 @@ import type {
   StudioSnapshot,
   TargetMode,
 } from '../types/contracts';
-import { hostRpc } from '../services/hostBridge';
+import { friendlyHostError, hostRpc } from '../services/hostBridge';
 import { postStudioAction } from '../services/studioHub';
 import {
+  formatFriendlyModelName,
   formatProviderBadge,
   formatShortCarrier,
   normalizeModelCatalogList,
@@ -50,10 +51,11 @@ interface ComposerConfigState {
 
 interface OptimisticLockEntry {
   until: number;
+  baseRev: string;
   patch: Partial<ComposerConfigState>;
 }
 
-const OPTIMISTIC_LOCK_MS = 2_500;
+const OPTIMISTIC_LOCK_MS = 8_000;
 const optimisticLocks = new Map<string, OptimisticLockEntry>();
 
 const ORDERED_PLATFORMS: PlatformId[] = ['chatgpt', 'gemini', 'claude'];
@@ -64,7 +66,37 @@ const PLATFORM_LABELS: Record<PlatformId, string> = {
   claude: 'Claude',
 };
 
-const CHATGPT_MODELS_CACHE_KEY = 'relaystudio.chatgpt.models_cache';
+function getProviderModelsCacheKey(plat: PlatformId): string {
+  return `relaystudio.${plat}.models_cache`;
+}
+
+const CASE_INSENSITIVE_CONFIG_KEYS = new Set<keyof ComposerConfigState>([
+  'targetMode',
+  'provider',
+  'carrier',
+  'targetModel',
+  'reasoningEffort',
+]);
+
+function doesLockPatchMatchServer(
+  patch: Partial<ComposerConfigState>,
+  server: ComposerConfigState
+): boolean {
+  for (const rawKey of Object.keys(patch)) {
+    const key = rawKey as keyof ComposerConfigState;
+    const expected = patch[key];
+    if (expected === undefined) continue;
+    const actual = server[key];
+    if (CASE_INSENSITIVE_CONFIG_KEYS.has(key)) {
+      if (String(actual || '').trim().toLowerCase() !== String(expected || '').trim().toLowerCase()) {
+        return false;
+      }
+    } else if (actual !== expected) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const cleanCarrierLabel = (raw: string) =>
   String(raw || '')
@@ -104,6 +136,8 @@ function isDesktopCarrier(carrier: string | undefined): boolean {
 function normalizeChatgptEffort(raw: string | undefined): string {
   const s = (raw || '').trim().toLowerCase();
   if (!s || s === 'inherit' || s === 'auto' || s === '标准') return 'standard';
+  if (s === 'min' || s === 'minimal') return 'low';
+  if (s === 'extended') return 'high';
   if (s === 'max' || s === '极高' || s === '最高' || s === '超高') return 'xhigh';
   if (s === '即时' || s === 'instant' || s === '未开启思考') return 'none';
   return s;
@@ -246,26 +280,35 @@ export function TaskComposer({
   };
 
   const serverCfg = resolveServerConfig();
-  const activeLock = optimisticLocks.get(effectiveBindingKey);
-  const cfg: ComposerConfigState =
-    activeLock && Date.now() < activeLock.until
-      ? { ...serverCfg, ...activeLock.patch }
-      : serverCfg;
+  const serverRev = snapshot?.rev || '';
+  const rawLock = optimisticLocks.get(effectiveBindingKey);
+  let activeLock = rawLock && Date.now() < rawLock.until ? rawLock : undefined;
+  if (
+    activeLock &&
+    serverRev &&
+    serverRev !== activeLock.baseRev &&
+    doesLockPatchMatchServer(activeLock.patch, serverCfg)
+  ) {
+    optimisticLocks.delete(effectiveBindingKey);
+    activeLock = undefined;
+  }
+  const cfg: ComposerConfigState = activeLock
+    ? { ...serverCfg, ...activeLock.patch }
+    : serverCfg;
 
   useEffect(() => {
     onTargetSelectionChange?.(cfg.provider, cfg.carrier);
   }, [cfg.provider, cfg.carrier, onTargetSelectionChange]);
 
   const commitConfigPatch = (patch: Partial<ComposerConfigState>) => {
-    const prevPatch =
-      activeLock && Date.now() < activeLock.until ? activeLock.patch : {};
-    const mergedPatch = { ...prevPatch, ...patch };
-    const nextCfg: ComposerConfigState = { ...serverCfg, ...mergedPatch };
-
-    optimisticLocks.set(effectiveBindingKey, {
+    const mergedPatch = { ...(activeLock ? activeLock.patch : {}), ...patch };
+    const lockEntry: OptimisticLockEntry = {
       until: Date.now() + OPTIMISTIC_LOCK_MS,
+      baseRev: serverRev,
       patch: mergedPatch,
-    });
+    };
+
+    optimisticLocks.set(effectiveBindingKey, lockEntry);
     setTick((t) => t + 1);
 
     if (unlockTimerRef.current !== null) {
@@ -275,21 +318,57 @@ export function TaskComposer({
       setTick((t) => t + 1);
     }, OPTIMISTIC_LOCK_MS + 40);
 
-    void postStudioAction(infra.shieldBaseUrl, infra.studioToken, {
+    const changedFields: string[] = [];
+    const actionPayload: Record<string, unknown> = {
       action: 'set_task_composer_config',
       session_key: effectiveBindingKey,
-      target_mode: nextCfg.targetMode,
-      provider: nextCfg.provider,
-      carrier: nextCfg.carrier,
-      browser_profile: nextCfg.carrier,
-      target_model: nextCfg.targetModel,
-      reasoning_effort: nextCfg.reasoningEffort,
-      auto_resend_enabled: nextCfg.autoResendEnabled,
-      stall_seconds: nextCfg.stallSeconds,
-      max_retries: nextCfg.maxRetries,
-    }).catch((err) => {
-      onToast(`保存配置失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
-    });
+    };
+    if (patch.targetMode !== undefined) {
+      actionPayload.target_mode = patch.targetMode;
+      changedFields.push('target_mode');
+    }
+    if (patch.provider !== undefined) {
+      actionPayload.provider = patch.provider;
+      changedFields.push('provider');
+    }
+    if (patch.carrier !== undefined) {
+      actionPayload.carrier = patch.carrier;
+      actionPayload.browser_profile = patch.carrier;
+      changedFields.push('carrier', 'browser_profile');
+    }
+    if (patch.targetModel !== undefined) {
+      actionPayload.target_model = patch.targetModel;
+      changedFields.push('target_model');
+    }
+    if (patch.reasoningEffort !== undefined) {
+      actionPayload.reasoning_effort = patch.reasoningEffort;
+      changedFields.push('reasoning_effort');
+    }
+    if (patch.autoResendEnabled !== undefined) {
+      actionPayload.auto_resend_enabled = patch.autoResendEnabled;
+      changedFields.push('auto_resend_enabled');
+    }
+    if (patch.stallSeconds !== undefined) {
+      actionPayload.stall_seconds = patch.stallSeconds;
+      changedFields.push('stall_seconds');
+    }
+    if (patch.maxRetries !== undefined) {
+      actionPayload.max_retries = patch.maxRetries;
+      changedFields.push('max_retries');
+    }
+    actionPayload.changed_fields = changedFields;
+
+    void postStudioAction(infra.shieldBaseUrl, infra.studioToken, actionPayload)
+      .then(() => {
+        onActionSettled();
+      })
+      .catch((err) => {
+        if (optimisticLocks.get(effectiveBindingKey) === lockEntry) {
+          optimisticLocks.delete(effectiveBindingKey);
+          setTick((t) => t + 1);
+        }
+        onToast(friendlyHostError(err, '保存配置失败'), 'error');
+      });
   };
 
   // Connected providers set
@@ -307,45 +386,46 @@ export function TaskComposer({
     }
   }
 
-  // Dynamic models only + cached last non-empty ChatGPT catalog (ZERO hardcoded models)
-  const resolveChatgptModels = (): ModelCatalogItem[] => {
-    const step1 = normalizeModelCatalogList(
-      card?.AvailableModelsByProvider?.chatgpt ??
-        (card && normalizePlatformId(card.Provider) === 'chatgpt'
-          ? card.AvailableModels
-          : undefined),
-      'chatgpt'
-    );
-    const step2 =
-      step1.length > 0
-        ? step1
-        : normalizeModelCatalogList(
-            snapshot?.web_bridge?.available_models_by_provider?.chatgpt ??
-              snapshot?.web_bridge?.AvailableModelsByProvider?.chatgpt,
-            'chatgpt'
-          );
-    const step3 =
-      step2.length > 0
-        ? step2
-        : normalizeModelCatalogList(
-            snapshot?.web_bridge?.available_models ??
-              snapshot?.web_bridge?.AvailableModels,
-            'chatgpt'
-          );
+  // Unified dynamic + server/local cached model catalogs (ZERO hardcoded models)
+  const resolveProviderModels = (plat: PlatformId): ModelCatalogItem[] => {
+    const candidates: unknown[] = [
+      card?.AvailableModelsByProvider?.[plat],
+      card && normalizePlatformId(card.Provider) === plat
+        ? card.AvailableModels
+        : undefined,
+      snapshot?.web_bridge?.available_models_by_provider?.[plat] ??
+        snapshot?.web_bridge?.AvailableModelsByProvider?.[plat],
+      plat === 'chatgpt'
+        ? snapshot?.web_bridge?.available_models ??
+          snapshot?.web_bridge?.AvailableModels
+        : undefined,
+      snapshot?.web_bridge?.cached_models_by_provider?.[plat] ??
+        snapshot?.web_bridge?.CachedModelsByProvider?.[plat],
+    ];
 
-    if (step3.length > 0) {
+    let resolved: ModelCatalogItem[] = [];
+    for (const candidate of candidates) {
+      const normalized = normalizeModelCatalogList(candidate, plat);
+      if (normalized.length > 0) {
+        resolved = normalized;
+        break;
+      }
+    }
+
+    const cacheKey = getProviderModelsCacheKey(plat);
+    if (resolved.length > 0) {
       try {
-        localStorage.setItem(CHATGPT_MODELS_CACHE_KEY, JSON.stringify(step3));
+        localStorage.setItem(cacheKey, JSON.stringify(resolved));
       } catch {
         // Ignore storage errors
       }
-      return step3;
+      return resolved;
     }
 
     try {
-      const rawCached = localStorage.getItem(CHATGPT_MODELS_CACHE_KEY);
+      const rawCached = localStorage.getItem(cacheKey);
       if (rawCached) {
-        return normalizeModelCatalogList(JSON.parse(rawCached), 'chatgpt');
+        return normalizeModelCatalogList(JSON.parse(rawCached), plat);
       }
     } catch {
       // Ignore invalid cache
@@ -353,39 +433,29 @@ export function TaskComposer({
     return [];
   };
 
-  const resolvePublicModels = (plat: 'gemini' | 'claude'): ModelCatalogItem[] => {
-    const fromCard = normalizeModelCatalogList(
-      card?.AvailableModelsByProvider?.[plat] ??
-        (card && normalizePlatformId(card.Provider) === plat
-          ? card.AvailableModels
-          : undefined),
-      plat
-    );
-    if (fromCard.length > 0) return fromCard;
-    return normalizeModelCatalogList(
-      snapshot?.web_bridge?.available_models_by_provider?.[plat] ??
-        snapshot?.web_bridge?.AvailableModelsByProvider?.[plat],
-      plat
-    );
-  };
-
   const modelsByPlatform: Record<PlatformId, ModelCatalogItem[]> = {
-    chatgpt: resolveChatgptModels(),
-    gemini: resolvePublicModels('gemini'),
-    claude: resolvePublicModels('claude'),
+    chatgpt: resolveProviderModels('chatgpt'),
+    gemini: resolveProviderModels('gemini'),
+    claude: resolveProviderModels('claude'),
   };
 
   const selectedPlatform: PlatformId = cfg.provider;
   const rawTargetModel = (cfg.targetModel || 'inherit').trim();
-  const activeDynamicModel =
-    rawTargetModel && rawTargetModel !== 'inherit'
-      ? modelsByPlatform[selectedPlatform].find((m) => m.id === rawTargetModel)
-      : undefined;
-  const selectedModel: string = activeDynamicModel ? activeDynamicModel.id : 'inherit';
+  const isInheritModel = !rawTargetModel || rawTargetModel.toLowerCase() === 'inherit';
+  const activeDynamicModel = !isInheritModel
+    ? modelsByPlatform[selectedPlatform].find(
+        (m) => m.id.toLowerCase() === rawTargetModel.toLowerCase()
+      )
+    : undefined;
+  const selectedModel: string = isInheritModel
+    ? 'inherit'
+    : activeDynamicModel?.id || rawTargetModel;
   const activeModelLabel: string =
     selectedModel === 'inherit'
       ? '默认'
-      : activeDynamicModel?.label || activeDynamicModel?.id || selectedModel;
+      : activeDynamicModel?.label ||
+        activeDynamicModel?.id ||
+        formatFriendlyModelName(rawTargetModel);
 
   const modelTriggerDisplay = `${PLATFORM_LABELS[selectedPlatform]} · ${activeModelLabel}`;
   const modelTriggerTooltip =
@@ -403,17 +473,29 @@ export function TaskComposer({
       targetModel: nextModelId,
     };
 
+    if (nextProv !== cfg.provider) {
+      const savedForPlat =
+        card?.CarrierByProvider?.[nextProv] ||
+        launchpadBinding?.carrier_by_provider?.[nextProv] ||
+        '';
+      if (savedForPlat && (nextProv === 'chatgpt' || !isDesktopCarrier(savedForPlat))) {
+        patch.carrier = savedForPlat;
+      } else if (nextProv !== 'chatgpt' && isDesktopCarrier(cfg.carrier)) {
+        patch.carrier = fallbackNonDesktopCarrier;
+      }
+    } else if (nextProv !== 'chatgpt' && isDesktopCarrier(cfg.carrier)) {
+      patch.carrier = fallbackNonDesktopCarrier;
+    }
+
     if (nextProv !== 'chatgpt') {
       patch.reasoningEffort = 'inherit';
-      if (isDesktopCarrier(cfg.carrier)) {
-        const savedForPlat = card?.CarrierByProvider?.[nextProv];
-        patch.carrier =
-          savedForPlat && !isDesktopCarrier(savedForPlat)
-            ? savedForPlat
-            : fallbackNonDesktopCarrier;
-      }
     } else if (nextModelId !== 'inherit' && /-instant$/i.test(nextModelId)) {
       patch.reasoningEffort = 'none';
+    } else if (
+      nextModelId !== 'inherit' &&
+      normalizeChatgptEffort(cfg.reasoningEffort) === 'none'
+    ) {
+      patch.reasoningEffort = 'standard';
     }
 
     setModelMenuOpen(false);
@@ -604,7 +686,7 @@ export function TaskComposer({
       }
       onActionSettled();
     } catch (err) {
-      onToast(`派发失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      onToast(friendlyHostError(err, '派发失败'), 'error');
     } finally {
       setSending(false);
     }
@@ -766,7 +848,8 @@ export function TaskComposer({
 
                           {platModels.map((m) => {
                             const isSelected =
-                              selectedPlatform === plat && selectedModel === m.id;
+                              selectedPlatform === plat &&
+                              selectedModel.toLowerCase() === m.id.toLowerCase();
                             const mLabel = m.label || m.id;
                             return (
                               <button
@@ -834,7 +917,10 @@ export function TaskComposer({
             style={{ maxWidth: isNarrow ? '180px' : '236px', paddingRight: '24px' }}
             aria-label="宿主载体"
             title="按任务独立绑定目标浏览器或 ChatGPT 桌面端"
-            value={cfg.carrier}
+            value={
+              carrierOptions.find((c) => c.Id.toLowerCase() === cfg.carrier.toLowerCase())?.Id ||
+              cfg.carrier
+            }
             onChange={(e) =>
               commitConfigPatch({
                 carrier: (e.currentTarget as HTMLSelectElement).value,

@@ -23,6 +23,9 @@ import urllib.request
 import uuid
 
 import RelayCdp
+from RelayAuthorization import AuthorizationError, AuthorizationStore
+from RelayAuthorizationHTTP import AuthorizationHTTPMixin
+from RelayToolPolicy import authorize_rpc, filter_tools_payload, tool_result_record
 
 
 _UPSTREAM_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -63,6 +66,144 @@ _STUDIO_SSE_COND = threading.Condition()
 _STUDIO_SSE_SEQ = 0
 _STUDIO_LOCAL_TOKEN_LOCK = threading.Lock()
 _STUDIO_LOCAL_TOKEN_CACHE: dict[str, tuple[int, int, str]] = {}
+_PUBLIC_INGRESS_LOCK = threading.Lock()
+_PUBLIC_INGRESS_MEMO: dict[tuple[str, str], tuple[float, str]] = {}
+
+
+def _normalize_public_origin(raw_url: str) -> tuple[str, str]:
+    text = str(raw_url or "").strip()
+    if not text:
+        return "", ""
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except Exception:
+        return "", ""
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return "", ""
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return "", ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    is_default_port = (port is None) or (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    authority = host_fmt if is_default_port else f"{host_fmt}:{port}"
+    return f"{scheme}://{authority}", host
+
+
+def _compute_public_tunnel_endpoint_key(norm_origin: str) -> str:
+    canonical = f"{str(norm_origin or '').strip().rstrip('/').lower()}/mcp"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def _write_json_atomic(path: str, doc: dict) -> None:
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+
+
+def _record_public_ingress_receipt(
+    data_root: str,
+    public_url: str,
+    endpoint: str,
+    user_agent: str = "",
+    throttle_sec: float = 60.0,
+) -> bool:
+    if not data_root:
+        return False
+    ua = str(user_agent or "").strip()
+    if ua.lower().startswith("relaystudio-edgeprobe"):
+        return False
+    norm_url, host = _normalize_public_origin(public_url)
+    if not norm_url:
+        return False
+    ep = str(endpoint or "/").strip() or "/"
+    endpoint_key = _compute_public_tunnel_endpoint_key(norm_url)
+    abs_root = os.path.abspath(data_root)
+    now_unix = time.time()
+    memo_key = (abs_root, endpoint_key)
+    with _PUBLIC_INGRESS_LOCK:
+        prev = _PUBLIC_INGRESS_MEMO.get(memo_key)
+        if prev and throttle_sec > 0 and (now_unix - prev[0]) < throttle_sec:
+            return False
+        os.makedirs(abs_root, exist_ok=True)
+        now_utc = datetime.fromtimestamp(now_unix, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        passive_path = os.path.join(abs_root, f"public-tunnel-passive-{endpoint_key}.json")
+        prev_passive_count = 0
+        try:
+            if os.path.exists(passive_path):
+                with open(passive_path, "r", encoding="utf-8-sig") as f:
+                    prev_passive = json.load(f)
+                if isinstance(prev_passive, dict):
+                    prev_passive_count = int(prev_passive.get("seen_count", 0))
+        except Exception:
+            prev_passive_count = 0
+        passive_doc = {
+            "version": 1,
+            "endpoint_key": endpoint_key,
+            "public_url": norm_url,
+            "canonical_mcp_url": f"{norm_url}/mcp",
+            "host": host,
+            "last_external_visit_utc": now_utc,
+            "last_seen_utc": now_utc,
+            "last_seen_unix": int(now_unix),
+            "last_endpoint": ep,
+            "seen_count": prev_passive_count + 1,
+        }
+        _write_json_atomic(passive_path, passive_doc)
+
+        path = os.path.join(abs_root, "public-ingress-receipts.json")
+        payload = {"version": 1, "receipts": {}}
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    payload["receipts"] = dict(loaded.get("receipts") or {})
+        except Exception:
+            payload = {"version": 1, "receipts": {}}
+        prev_row = payload["receipts"].get(norm_url)
+        seen_count = int(prev_row.get("seen_count", 0)) + 1 if isinstance(prev_row, dict) else 1
+        payload["receipts"][norm_url] = {
+            "endpoint_key": endpoint_key,
+            "public_url": norm_url,
+            "host": host,
+            "last_external_visit_utc": now_utc,
+            "last_seen_utc": now_utc,
+            "last_seen_unix": int(now_unix),
+            "last_endpoint": ep,
+            "seen_count": seen_count,
+        }
+        _write_json_atomic(path, payload)
+        _PUBLIC_INGRESS_MEMO[memo_key] = (now_unix, ep)
+        return True
+
+
+def _signal_desktop_restore_event() -> bool:
+    if not _HOST_SIDE_EFFECTS_ENABLED or os.name != "nt" or os.environ.get("RELAYSTUDIO_DISABLE_DESKTOP_WAKE"):
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenEventW(0x0002, False, "Local\\RelayStudio.OpenAI.RestoreEvent")
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.SetEvent(handle))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
 HEARTBEAT_DISK_FLUSH_INTERVAL_SEC = 10.0
 SNAPSHOT_SLATE_TTL_SEC = 1.8
 _STUDIO_SNAPSHOT_TTL_SEC = SNAPSHOT_SLATE_TTL_SEC
@@ -741,24 +882,39 @@ PIPELINE_ACTIVE_WINDOW_SEC = 60.0
 
 
 def _probe_pipeline_state_mtime(workspace_root: str, now_epoch: float | None = None) -> float:
-    """Spec v4.7 §2.2: newest mtime of `<root>/.scratch/pipeline.state.json` or `<root>/engine-data/tmp/**/pipeline.state.json`."""
+    """Spec v4.7 §2.2: newest mtime of `<root>/.scratch/pipeline.state.json` or bounded `<root>/engine-data/tmp/<run>/pipeline.state.json`."""
     root = str(workspace_root or "").strip()
     if not root:
         return 0.0
-    now = now_epoch if now_epoch is not None else time.time()
+    check_now = time.time()
     key = os.path.normcase(os.path.abspath(root))
     cached = _PIPELINE_PROBE_CACHE.get(key)
-    if cached and (now - cached[0]) < 5.0:
+    if cached and 0.0 <= (check_now - cached[0]) < 5.0:
         return cached[1]
     best = 0.0
+    deadline = time.monotonic() + 0.05
     try:
         if os.path.isdir(root):
             cand_paths = [os.path.join(root, ".scratch", "pipeline.state.json")]
             eng_tmp = os.path.join(root, "engine-data", "tmp")
             if os.path.isdir(eng_tmp):
-                for dirpath, _dirs, files in os.walk(eng_tmp):
-                    if "pipeline.state.json" in files:
-                        cand_paths.append(os.path.join(dirpath, "pipeline.state.json"))
+                cand_paths.append(os.path.join(eng_tmp, "pipeline.state.json"))
+                scanned = 0
+                try:
+                    with os.scandir(eng_tmp) as entries:
+                        for entry in entries:
+                            if scanned >= 64 or time.monotonic() > deadline:
+                                break
+                            try:
+                                if not entry.is_dir(follow_symlinks=False):
+                                    continue
+                            except OSError:
+                                continue
+                            scanned += 1
+                            cand_paths.append(os.path.join(entry.path, "pipeline.state.json"))
+                            cand_paths.append(os.path.join(entry.path, ".scratch", "pipeline.state.json"))
+                except OSError:
+                    pass
             for p in cand_paths:
                 try:
                     best = max(best, os.path.getmtime(p))
@@ -766,7 +922,7 @@ def _probe_pipeline_state_mtime(workspace_root: str, now_epoch: float | None = N
                     pass
     except Exception:
         best = 0.0
-    _PIPELINE_PROBE_CACHE[key] = (now, best)
+    _PIPELINE_PROBE_CACHE[key] = (time.time(), best)
     return best
 
 
@@ -816,6 +972,8 @@ def _enqueue_retire_action(
     operation: str = "archive",
     provider: str = "",
     carrier: str = "",
+    is_auto_wakeup: bool = False,
+    parent_msg_id: str = "",
 ) -> dict | None:
     """Enqueue a session retirement / restoration / deletion action on a conversation if conv_uuid is non-empty."""
     clean_uuid = str(conv_uuid or "").strip()
@@ -831,13 +989,34 @@ def _enqueue_retire_action(
     if not isinstance(retire_list, list):
         retire_list = []
         state["retire_actions"] = retire_list
+    clean_session = str(session_key or "").strip()
+    incoming_auto = bool(is_auto_wakeup)
     for existing in retire_list:
-        if isinstance(existing, dict) and existing.get("conv_uuid") == clean_uuid and existing.get("status") == "pending":
+        if (isinstance(existing, dict) and existing.get("conv_uuid") == clean_uuid
+                and str(existing.get("session_key") or "").strip() == clean_session
+                and existing.get("status") == "pending"):
+            existing_auto = _is_automatic_retire(existing)
+            # An automatic request cannot replace, accelerate or strengthen a
+            # pending manual/nonautomatic action, including its stop flag.
+            if incoming_auto and not existing_auto:
+                return existing
             ex_op = str(existing.get("operation") or "archive").strip().lower()
             if ex_op == op:
-                if stop_before_archive and op != "unarchive":
+                if not incoming_auto and existing_auto:
+                    existing["is_auto_wakeup"] = False
+                    existing.pop("parent_msg_id", None)
+                    existing["reason"] = str(reason or op).strip()
+                    existing["stop_before_archive"] = bool(stop_before_archive) and op != "unarchive"
+                    existing["stop_before_action"] = existing["stop_before_archive"]
+                    if not_before_epoch > 0:
+                        existing["not_before_epoch"] = float(not_before_epoch)
+                elif stop_before_archive and op != "unarchive":
                     existing["stop_before_archive"] = True
                     existing["stop_before_action"] = True
+                if incoming_auto:
+                    existing["is_auto_wakeup"] = True
+                    if parent_msg_id and not existing.get("parent_msg_id"):
+                        existing["parent_msg_id"] = str(parent_msg_id)
                 if not_before_epoch <= 0:
                     existing.pop("not_before_epoch", None)
                 return existing
@@ -847,7 +1026,7 @@ def _enqueue_retire_action(
     is_unarchive = op == "unarchive"
     stop_flag = False if is_unarchive else bool(stop_before_archive)
     item = {
-        "id": f"ret_{int(time.time() * 1000)}_{clean_uuid[:8]}_{op[:3]}",
+        "id": f"ret_{uuid.uuid4().hex[:16]}_{op[:3]}",
         "session_key": str(session_key or "").strip(),
         "provider": eff_provider,
         "carrier": eff_carrier,
@@ -857,6 +1036,8 @@ def _enqueue_retire_action(
         "project_prefix": str(project_prefix or "").strip(),
         "operation": op,
         "reason": str(reason or op).strip(),
+        "is_auto_wakeup": incoming_auto,
+        "parent_msg_id": str(parent_msg_id or "").strip() if incoming_auto else "",
         "stop_before_archive": stop_flag,
         "stop_before_action": stop_flag,
         "archive_conversation": (op == "archive" and eff_provider == "chatgpt"),
@@ -4772,23 +4953,19 @@ def _build_session_queue_slice(queue_list: list | None, session_key: str, now_ep
         conv_uuid = str(m.get("conv_uuid") or "")
         item_id = str(m.get("id") or "")
         item_mode = str(m.get("mode") or default_mode)
+        # PowerShell 5.1 rejects case-only JSON aliases; property access is already case-insensitive.
         return {
             "id": item_id,
-            "Id": item_id,
             "session_key": session_key,
             "SessionKey": session_key,
             "prompt": full_prompt,
-            "Prompt": full_prompt,
             "display_text": display_txt,
             "DisplayText": display_txt,
             "text": display_txt,
-            "Text": display_txt,
             "status": eff_status,
-            "Status": eff_status,
             "StatusText": status_txt,
             "status_text": status_txt,
             "mode": item_mode,
-            "Mode": item_mode,
             "created_at": created_iso,
             "CreatedAt": created_iso,
             "claimed_at": claimed_iso,
@@ -4919,6 +5096,7 @@ def _compute_studio_state_sig(data_root: str, tasks_root: str, wb_path: str, now
     registry_path = os.path.join(data_root, "task-registry.json") if data_root else ""
     settings_path = os.path.join(data_root, "settings.json") if data_root else ""
     aliases_path = os.path.join(data_root, "session-aliases.json") if data_root else ""
+    oauth_auth_path = os.path.join(data_root, "oauth-authorization-v2.json") if data_root else ""
     wb_sig, _ = _get_wb_logical_sigs(wb_path, now)
     codex_path = _CODEX_GLOBAL_STATE_PATH or (
         os.path.expanduser(os.path.join("~", ".codex", ".codex-global-state.json"))
@@ -4933,6 +5111,7 @@ def _compute_studio_state_sig(data_root: str, tasks_root: str, wb_path: str, now
         _file_stat_sig(registry_path),
         _file_stat_sig(settings_path),
         _file_stat_sig(aliases_path),
+        _file_stat_sig(oauth_auth_path),
         _file_stat_sig(codex_path),
         _tasks_dir_stat_sig(tasks_root),
         int(now // 20),
@@ -5442,13 +5621,11 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
                 status_txt, status_lbl, badge_bg, badge_fg = "待执行", "○ 排队待命", "#F4F4F5", "#71717A"
             st_upd_iso = str(st.get("updated_at") or "").strip()
             st_upd_txt = _format_local_time_text(_parse_iso_epoch(st_upd_iso), include_date=False) if st_upd_iso else ""
+            # Keep canonical keys unique under PowerShell's case-insensitive JSON conversion.
             ui_steps.append({
                 "id": st_id,
-                "Id": st_id,
                 "title": st_title,
-                "Title": st_title,
                 "status": st_status,
-                "Status": st_status,
                 "StatusText": status_txt,
                 "StatusLabel": status_lbl,
                 "BadgeBg": badge_bg,
@@ -5643,13 +5820,15 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
         elapsed_sec = 0 if vital_state == "LIVE" else (stopped_elapsed_sec if vital_state == "STOPPED" else raw_elapsed)
 
         task_completed = is_task_completed(t_obj)
+        task_blocked = _is_task_blocked(t_obj)
         is_stalled = (
             (not is_archived)
+            and (not task_blocked)
             and (not task_completed)
             and (vital_state == "STOPPED")
             and (stopped_elapsed_sec >= task_stall_threshold_sec)
         )
-        is_active = (not is_archived) and (not is_stalled)
+        is_active = (not is_archived) and (not task_blocked) and (not is_stalled)
 
         if is_archived:
             status_badge = "● 已归档"
@@ -5659,6 +5838,14 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
             card_bg = "#F8FAFC"
             card_border = "#E2E8F0"
             dot_color = "#94A3B8"
+        elif task_blocked:
+            status_badge = "任务受阻"
+            status_fg = "#B45309"
+            status_bg = "#FEF3C7"
+            status_border = "#FDE68A"
+            card_bg = "#FFFBEB"
+            card_border = "#FDE68A"
+            dot_color = "#D97706"
         elif task_completed:
             status_badge = "● 已完成"
             status_fg = "#15803D"
@@ -5830,7 +6017,8 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
             "CardBg": card_bg,
             "CardBorder": card_border,
             "DotColor": dot_color,
-            "Lifecycle": "archived" if is_archived else ("completed" if task_completed else "active"),
+            "Lifecycle": "archived" if is_archived else ("blocked" if task_blocked else ("completed" if task_completed else "active")),
+            "IsBlocked": task_blocked,
             "IsCompleted": bool(task_completed),
             "IsStalled": is_stalled,
             "IsActive": is_active,
@@ -5898,12 +6086,18 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
             "AvailableModels": effective_models,
             "available_models_by_provider": _visible_provider_catalogs(wb_state),
             "AvailableModelsByProvider": _visible_provider_catalogs(wb_state),
+            "cached_models_by_provider": dict(
+                (wb_state.get("models_cache") or {}).get("by_provider")
+                or wb_state.get("available_models_by_provider")
+                or {}
+            ),
             "connected_providers": _connected_providers(wb_state),
             "desktop_app_online": desktop_online,
             "DesktopAppOnline": desktop_online,
         },
     }
     ws_roots_tuple = tuple(sorted({str(s.get("WorkspaceRoot") or "") for s in sessions if s.get("WorkspaceRoot")}))
+    finish_epoch = time.time()
     with _STUDIO_SNAPSHOT_SLATE_LOCK:
         _STUDIO_SNAPSHOT_SLATE.clear()
         _STUDIO_SNAPSHOT_SLATE.update(
@@ -5911,9 +6105,9 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
                 "key": slate_key,
                 "mutation_seq": _STUDIO_STATE_MUTATION_SEQ,
                 "sig": final_sig,
-                "ts": now_epoch,
+                "ts": finish_epoch,
                 "ws_roots": ws_roots_tuple,
-                "pipe_mtimes": tuple(_probe_pipeline_state_mtime(r, now_epoch) for r in ws_roots_tuple),
+                "pipe_mtimes": tuple(_probe_pipeline_state_mtime(r, finish_epoch) for r in ws_roots_tuple),
                 "snapshot": copy.deepcopy(out_snap),
             }
         )
@@ -7214,6 +7408,44 @@ def _trigger_public_tunnel_guardian_async(data_root: str, listen_port: int = 876
     return True
 
 
+def _is_task_blocked(task: dict | None) -> bool:
+    """The task ledger status is authoritative; user delivery preferences stay unchanged."""
+    return isinstance(task, dict) and str(task.get("status") or "").strip().lower() == "blocked"
+
+
+def _blocked_task_ids(tasks_root: str = "", tasks_by_id: dict | None = None) -> set[str]:
+    tasks = tasks_by_id.values() if tasks_by_id is not None else load_all_tasks(tasks_root)
+    return {str(t.get("id") or "").strip() for t in tasks if _is_task_blocked(t) and t.get("id")}
+
+
+def _is_automatic_message(item: dict) -> bool:
+    return bool(item.get("is_auto_wakeup")) and not bool(item.get("manual_send"))
+
+
+def _is_automatic_retire(item: dict) -> bool:
+    if item.get("manual_send"):
+        return False
+    if "is_auto_wakeup" in item:
+        return bool(item.get("is_auto_wakeup"))
+    # Older guardian records do not preserve merged manual intent. Block these
+    # conservatively; do not pretend their original provenance can be recovered.
+    return str(item.get("reason") or "") in ("guardian_handover", "guardian_error_handover")
+
+
+def _cancel_blocked_auto_pending(state: dict, blocked_ids: set[str], now_iso: str) -> bool:
+    """Cancel only pending automatic work; already-issued browser claims stay untouched."""
+    changed = False
+    for key, is_automatic in (("queue", _is_automatic_message), ("retire_actions", _is_automatic_retire)):
+        for item in state.get(key, []):
+            if (isinstance(item, dict) and item.get("status") == "pending"
+                    and str(item.get("session_key") or "").strip() in blocked_ids and is_automatic(item)):
+                item["status"] = "cancelled"
+                item["cancelled_at"] = now_iso
+                item["last_error"] = "task_blocked"
+                changed = True
+    return changed
+
+
 def _run_host_maintenance(wb_path: str, tasks_root: str) -> None:
     """Spec v4.1 Q7: cold-start closed hosts (minimized, no focus) and pump the Desktop CDP bridge."""
     if not _HOST_SIDE_EFFECTS_ENABLED:
@@ -7250,6 +7482,7 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
         return {"ok": True, "enabled": False}
 
     snap = build_studio_snapshot(data_root, tasks_root, wb_path)
+    blocked_ids = _blocked_task_ids(tasks_root)
     now_iso = _utc_now_iso()
     now_epoch = time.time()
     actions_taken = []
@@ -7260,7 +7493,7 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
         bindings = state.get("session_bindings") or {}
         breakers = state.get("breakers") or {}
         queue = state.get("queue") or []
-        dirty = False
+        dirty = _cancel_blocked_auto_pending(state, blocked_ids, now_iso)
 
         # R4: Prune expired tabs whose last_seen_at is older than 15 seconds
         for tk, tv in list(tabs.items()):
@@ -7275,7 +7508,7 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
 
         for sess in snap.get("sessions", []):
             s_key = sess["SessionKey"]
-            if sess.get("IsArchived") or sess.get("IsCompleted"):
+            if s_key in blocked_ids or sess.get("IsArchived") or sess.get("IsCompleted"):
                 continue
             if sess.get("TotalStepCount", 0) > 0 and sess.get("ProgressPercent", 0) >= 100:
                 continue
@@ -7425,7 +7658,7 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
                 m for m in queue
                 if isinstance(m, dict) and m.get("session_key") == s_key and m.get("status") in ("pending", "claimed")
             ]
-            if any(m.get("manual_send") or m.get("mode") == "custom_message" for m in in_flight_msgs):
+            if any(not _is_automatic_message(m) or m.get("mode") == "custom_message" for m in in_flight_msgs):
                 continue
             if in_flight_msgs:
                 if can_upgrade_pending and brk.get("stage") != "HandoverSent":
@@ -7449,6 +7682,8 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
                                     project_prefix=str(binding.get("project_prefix") or ""),
                                     reason="guardian_error_handover",
                                     now_iso=now_iso,
+                                    is_auto_wakeup=True,
+                                    parent_msg_id=str(pm.get("id") or ""),
                                 )
                                 _bind_conv_uuid(binding, "", clear_if_empty=True)
                                 binding["tab_id"] = ""
@@ -7525,6 +7760,7 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
             )
 
             if need_handover:
+                handover_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
                 res_m, res_e = _resolve_dispatch_model_and_effort(
                     state,
                     s_key,
@@ -7543,6 +7779,8 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
                         project_prefix=str(binding.get("project_prefix") or ""),
                         reason="guardian_handover",
                         now_iso=now_iso,
+                        is_auto_wakeup=True,
+                        parent_msg_id=handover_msg_id,
                     )
                     _bind_conv_uuid(binding, "", clear_if_empty=True)
                     binding["tab_id"] = ""
@@ -7551,7 +7789,7 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
                 brk["consecutive_dead_handovers"] = int(brk.get("consecutive_dead_handovers") or 0) + 1
                 h_txt = _build_handover_prompt(sess)
                 msg_entry = {
-                    "id": f"msg_{uuid.uuid4().hex[:12]}",
+                    "id": handover_msg_id,
                     "session_key": s_key,
                     "provider": _platform(binding),
                     "wfr_id": str(sess.get("WfrId") or s_key),
@@ -7814,10 +8052,11 @@ class DesktopAppBridge:
         sleeper = sleep_fn or time.sleep
         now_iso = _utc_now_iso()
         tasks_by_id = {str(t["id"]): t for t in (load_all_tasks(tasks_root) if tasks_root else []) if t.get("id")}
+        blocked_ids = _blocked_task_ids(tasks_root, tasks_by_id)
 
         with _WEB_BRIDGE_LOCK:
             state = _load_web_bridge_state(wb_path)
-            stale_claims = False
+            stale_claims = _cancel_blocked_auto_pending(state, blocked_ids, now_iso)
             now_epoch = time.time()
             for m in state["queue"]:
                 if not isinstance(m, dict):
@@ -7866,7 +8105,22 @@ class DesktopAppBridge:
             if not endpoint.get("port"):
                 cls._cached_port = None
                 if has_work:
-                    cls._ensure_host(endpoint, launcher_fn)
+                    # Endpoint discovery may outlast a task-state change. This
+                    # offline branch returns after launch, so refresh only here.
+                    blocked_ids = _blocked_task_ids(tasks_root)
+                    with _WEB_BRIDGE_LOCK:
+                        current = _load_web_bridge_state(wb_path)
+                        if _cancel_blocked_auto_pending(current, blocked_ids, now_iso):
+                            _save_web_bridge_state(wb_path, current)
+                        selected_ids = {m.get("id") for m in pending_msgs}
+                        retire_ids = {r.get("id") for r in pending_retires}
+                        has_work = any(isinstance(m, dict) and m.get("status") == "pending"
+                                       and m.get("id") in selected_ids for m in current.get("queue", []))
+                        has_work = has_work or any(isinstance(r, dict) and r.get("status") == "pending"
+                                                  and r.get("id") in retire_ids
+                                                  for r in current.get("retire_actions", []))
+                    if has_work:
+                        cls._ensure_host(endpoint, launcher_fn)
                 return {"ok": True, "processed": 0, "desktop_online": False}
             cls._cached_port = int(endpoint["port"])
             evaluate = cls._make_cdp_evaluate(cls._cached_port)
@@ -7940,6 +8194,32 @@ class DesktopAppBridge:
                 blocked_cand_id = str(cand.get("id") or "")
                 blocked_reason = "busy_generating" if desk_busy else "user_draft"
 
+        # Refresh once before local effects. A browser poll already returned to
+        # another process cannot be revoked here; this Desktop claim is still ours.
+        if selected:
+            blocked_ids = _blocked_task_ids(tasks_root)
+            with _WEB_BRIDGE_LOCK:
+                current = _load_web_bridge_state(wb_path)
+                changed = _cancel_blocked_auto_pending(current, blocked_ids, now_iso)
+                if selected:
+                    owned = next((m for m in current.get("queue", []) if isinstance(m, dict)
+                                  and m.get("id") == selected.get("id") and m.get("status") == "claimed"
+                                  and m.get("claimed_tab_id") == cls.TAB_ID
+                                  and m.get("claimed_at") == selected.get("claimed_at")), None)
+                    if owned is None:
+                        selected = None
+                    elif (_is_automatic_message(owned)
+                          and str(owned.get("session_key") or "").strip() in blocked_ids):
+                        # This tick has not called deliver: cancellation is known,
+                        # unlike historical or externally-issued claimed actions.
+                        owned["status"] = "cancelled"
+                        owned["cancelled_at"] = now_iso
+                        owned["last_error"] = "task_blocked_before_delivery"
+                        selected = None
+                        changed = True
+                if changed:
+                    _save_web_bridge_state(wb_path, current)
+
         delivery: dict | None = None
         if selected:
             try:
@@ -7947,21 +8227,41 @@ class DesktopAppBridge:
             except Exception as exc:
                 delivery = {"ok": False, "error": f"cdp_error:{exc}", "retry_safe": True}
 
+        def pending_retires_before_effect(actions: list[dict]) -> list[dict]:
+            # One ledger read per effect batch, never one per retire record.
+            # Delivery and stop may each take long enough for the task to block.
+            blocked_now = _blocked_task_ids(tasks_root)
+            with _WEB_BRIDGE_LOCK:
+                current = _load_web_bridge_state(wb_path)
+                changed = _cancel_blocked_auto_pending(current, blocked_now, now_iso)
+                action_ids = {r.get("id") for r in actions}
+                allowed = [dict(r) for r in current.get("retire_actions", [])
+                           if isinstance(r, dict) and r.get("id") in action_ids
+                           and r.get("status") == "pending"]
+                if changed:
+                    _save_web_bridge_state(wb_path, current)
+            return allowed
+
         archived_ok: set[str] = set()
         retired_attempted: list[str] = []
         if pending_retires and page_state:
+            pending_retires = pending_retires_before_effect(pending_retires)
             if any(
                 bool(r.get("stop_before_archive") or r.get("stop_before_action"))
                 and str(r.get("operation") or "archive").strip().lower() != "unarchive"
                 for r in pending_retires
             ):
                 session.stop_generation()
-            if hasattr(session, "execute_retire_actions"):
-                archived_ok = set(session.execute_retire_actions(pending_retires))
-            else:
-                uuids = [str(r.get("conv_uuid") or "") for r in pending_retires if r.get("conv_uuid")]
-                archived_ok = set(session.archive(uuids))
-            retired_attempted = [str(r.get("id") or "") for r in pending_retires]
+                # A completed stop is not undone; a newly blocked task can still
+                # prevent the subsequent archive/delete/close batch.
+                pending_retires = pending_retires_before_effect(pending_retires)
+            if pending_retires:
+                if hasattr(session, "execute_retire_actions"):
+                    archived_ok = set(session.execute_retire_actions(pending_retires))
+                else:
+                    uuids = [str(r.get("conv_uuid") or "") for r in pending_retires if r.get("conv_uuid")]
+                    archived_ok = set(session.archive(uuids))
+                retired_attempted = [str(r.get("id") or "") for r in pending_retires]
 
         processed = 0
         with _WEB_BRIDGE_LOCK:
@@ -8539,9 +8839,12 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
             if b.get("browser_profile") and b["browser_profile"] != browser_profile and not is_generating and retired:
                 return tab_record
             # Spec v4.3: a task that the App panel did not mint (typed as `@relay studio` inside some ChatGPT window) belongs to
-            # the host that physically holds its conversation: adopt that host on the very first claim.
+            # the host that physically holds its conversation: adopt that host on the very first claim,
+            # unless the user explicitly locked a carrier/browser in Studio.
             if (
                 not b.get("app_initiated")
+                and not b.get("user_locked_carrier")
+                and not b.get("user_locked_browser")
                 and not retired
                 and b.get("browser_profile") != browser_profile
                 and not browser_profile.lower().endswith(":default")
@@ -8632,9 +8935,11 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
     now_epoch = time.time()
     tasks = load_all_tasks(tasks_root)
     tasks_by_id = {str(t["id"]): t for t in tasks if t.get("id")}
+    blocked_ids = _blocked_task_ids(tasks_root, tasks_by_id)
 
     with _WEB_BRIDGE_LOCK:
         state = _load_web_bridge_state(wb_path)
+        _cancel_blocked_auto_pending(state, blocked_ids, now_iso)
         default_browser = str(payload.get("browser") or "Chrome").strip()
         default_profile = _normalize_profile_spec(str(payload.get("browser_profile") or f"{default_browser}:Default").strip(), default_browser)
         browser_instance_id = str(payload.get("browser_instance_id") or "").strip()
@@ -8822,6 +9127,8 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
                             project_prefix=str(binding.get("project_prefix") or ""),
                             reason="deferred_handover_stopped",
                             now_iso=now_iso,
+                            is_auto_wakeup=_is_automatic_message(msg),
+                            parent_msg_id=str(msg.get("id") or ""),
                         )
                         _bind_conv_uuid(binding, "", clear_if_empty=True)
                         binding["tab_id"] = ""
@@ -9140,9 +9447,10 @@ def cold_start_pending_hosts(wb_path: str, only_msg_id: str = "", tasks_root: st
     now = now_epoch if now_epoch is not None else time.time()
     now_iso = _utc_now_iso()
     jobs: list[dict] = []
+    blocked_ids = _blocked_task_ids(tasks_root)
     with _WEB_BRIDGE_LOCK:
         state = _load_web_bridge_state(wb_path)
-        dirty = False
+        dirty = _cancel_blocked_auto_pending(state, blocked_ids, now_iso)
         for m in state["queue"]:
             if not isinstance(m, dict) or m.get("status") != "pending":
                 continue
@@ -9197,6 +9505,17 @@ def cold_start_pending_hosts(wb_path: str, only_msg_id: str = "", tasks_root: st
             jobs.append({"msg_id": m.get("id"), "url": url, "browser": browser, "profile": profile, "mode": mode})
         if dirty:
             _save_web_bridge_state(wb_path, state)
+    if jobs:
+        # The ledger may have changed while selecting a host. Refresh once for
+        # this launch batch and retain only work still pending in the same queue.
+        blocked_ids = _blocked_task_ids(tasks_root)
+        with _WEB_BRIDGE_LOCK:
+            state = _load_web_bridge_state(wb_path)
+            if _cancel_blocked_auto_pending(state, blocked_ids, now_iso):
+                _save_web_bridge_state(wb_path, state)
+            pending_ids = {m.get("id") for m in state.get("queue", [])
+                           if isinstance(m, dict) and m.get("status") == "pending"}
+            jobs = [job for job in jobs if job.get("msg_id") in pending_ids]
     for job in jobs:
         try:
             job["ok"] = bool(launcher(job["url"], job["browser"], job["profile"], minimize_no_activate=True))
@@ -10246,13 +10565,28 @@ def _handle_studio_action_impl(data_root: str, tasks_root: str, wb_path: str, pa
             state = _load_web_bridge_state(wb_path)
             ar_cfg = state["auto_resend_config"]
             b = _ensure_binding_entry(state["session_bindings"].get(session_key), default_cfg=ar_cfg)
-            raw_requested_prof = _normalize_carrier_spec(str(payload.get("carrier") or payload.get("browser_profile") or "").strip())
-            new_provider = str(payload.get("provider") or "").strip()
+            raw_changed = payload.get("changed_fields")
+            changed_set = (
+                {str(k).strip().lower() for k in raw_changed if str(k).strip()}
+                if isinstance(raw_changed, list)
+                else None
+            )
+            has_explicit_carrier_field = (
+                bool({"carrier", "browser_profile"} & changed_set)
+                if changed_set is not None
+                else ("carrier" in payload or "browser_profile" in payload)
+            )
+            raw_requested_prof = (
+                _normalize_carrier_spec(str(payload.get("carrier") or payload.get("browser_profile") or "").strip())
+                if (changed_set is None or has_explicit_carrier_field)
+                else ""
+            )
+            new_provider = str(payload.get("provider") or "").strip() if (changed_set is None or "provider" in changed_set) else ""
             new_conv = str(payload.get("conv_uuid") or "").strip()
             new_tab_id = str(payload.get("tab_id") or "").strip()
             new_title = str(payload.get("title") or "").strip()
             new_proj = _extract_project_prefix("", str(payload.get("project_prefix") or ""))
-            new_mode = str(payload.get("target_mode") or "").strip()
+            new_mode = str(payload.get("target_mode") or "").strip() if (changed_set is None or "target_mode" in changed_set) else ""
 
             prev_provider = _platform(b)
             prev_prof = str(b.get("browser_profile") or "").strip()
@@ -10372,36 +10706,67 @@ def _handle_studio_action_impl(data_root: str, tasks_root: str, wb_path: str, pa
                 b["target_mode"] = _normalize_target_mode(new_mode)
                 if session_key in ("", "__new_task__"):
                     ar_cfg["target_mode"] = b["target_mode"]
-            has_target_model = "target_model" in payload and payload["target_model"] is not None
-            has_reasoning_effort = "reasoning_effort" in payload and payload["reasoning_effort"] is not None
+            raw_has_target_model = "target_model" in payload and payload["target_model"] is not None
+            raw_has_reasoning_effort = "reasoning_effort" in payload and payload["reasoning_effort"] is not None
+            has_target_model = (
+                (bool({"target_model", "model"} & changed_set) and raw_has_target_model)
+                if changed_set is not None
+                else raw_has_target_model
+            )
+            has_reasoning_effort = (
+                (bool({"reasoning_effort", "effort"} & changed_set) and raw_has_reasoning_effort)
+                if changed_set is not None
+                else raw_has_reasoning_effort
+            )
             if has_target_model:
                 b["target_model"] = str(payload["target_model"]).strip() or "inherit"
             if has_reasoning_effort:
                 b["reasoning_effort"] = str(payload["reasoning_effort"]).strip() or "inherit"
-            if has_reasoning_effort:
-                eff_model, eff_effort = _resolve_model_effort_linkage(b["target_model"], b["reasoning_effort"])
-                b["target_model"] = eff_model
-                b["reasoning_effort"] = eff_effort
-                if not session_key:
+            if has_target_model and not has_reasoning_effort:
+                m_low = b["target_model"].lower()
+                if m_low in ("gpt-6-instant", "gpt-5-6-instant") or m_low.endswith("-instant"):
+                    b["reasoning_effort"] = "none"
+                elif eff_provider == "chatgpt" and str(b.get("reasoning_effort") or "").strip().lower() in (
+                    "none", "instant", "即时", "未开启思考"
+                ):
+                    b["reasoning_effort"] = "inherit"
+                elif m_low.endswith("-pro") and b["reasoning_effort"].lower() not in (
+                    "标准", "极高", "最高", "超高", "standard", "high", "xhigh", "max", "inherit"
+                ):
+                    b["reasoning_effort"] = "inherit"
+                if session_key in ("", "__new_task__"):
                     ar_cfg["default_target_model"] = b["target_model"]
                     ar_cfg["default_reasoning_effort"] = b["reasoning_effort"]
-            elif has_target_model:
-                m_low = b["target_model"].lower()
-                if m_low in ("gpt-6-instant", "gpt-5-6-instant"):
-                    b["reasoning_effort"] = "none"
-                elif m_low.endswith("-pro") and b["reasoning_effort"] not in ("标准", "极高", "最高", "standard", "max", "inherit"):
-                    b["reasoning_effort"] = "inherit"
-                if not session_key:
+            elif has_reasoning_effort:
+                if changed_set is not None and has_target_model:
+                    # Explicit model + compatibility effort sent together by UI: respect explicit target_model first.
+                    m_low = b["target_model"].lower()
+                    if m_low.endswith("-instant"):
+                        b["reasoning_effort"] = "none"
+                    elif m_low.endswith("-thinking") and b["reasoning_effort"].lower() in ("none", "instant", "即时", "未开启思考"):
+                        eff_model, eff_effort = _resolve_model_effort_linkage(b["target_model"], b["reasoning_effort"])
+                        b["target_model"] = eff_model
+                        b["reasoning_effort"] = eff_effort
+                else:
+                    eff_model, eff_effort = _resolve_model_effort_linkage(b["target_model"], b["reasoning_effort"])
+                    b["target_model"] = eff_model
+                    b["reasoning_effort"] = eff_effort
+                if session_key in ("", "__new_task__"):
                     ar_cfg["default_target_model"] = b["target_model"]
                     ar_cfg["default_reasoning_effort"] = b["reasoning_effort"]
             if has_target_model or has_reasoning_effort:
                 b["user_locked_model"] = str(b.get("target_model") or "").strip().lower() not in ("", "inherit", "auto")
                 b["user_locked_effort"] = str(b.get("reasoning_effort") or "").strip().lower() not in ("", "inherit", "auto")
-            if "auto_resend_enabled" in payload:
+            auto_resend_changed = (
+                bool({"auto_resend_enabled", "enabled"} & changed_set)
+                if changed_set is not None
+                else True
+            )
+            if auto_resend_changed and "auto_resend_enabled" in payload:
                 b["auto_resend_enabled"] = bool(payload["auto_resend_enabled"])
                 if b["auto_resend_enabled"]:
                     ar_cfg["enabled"] = True
-            elif "enabled" in payload and action == "set_task_composer_config":
+            elif auto_resend_changed and "enabled" in payload and action == "set_task_composer_config":
                 b["auto_resend_enabled"] = bool(payload["enabled"])
                 if b["auto_resend_enabled"]:
                     ar_cfg["enabled"] = True
@@ -10607,139 +10972,27 @@ def handle_web_bridge_ack_retire(wb_path: str, payload: dict, now_iso: str = "")
 
 
 _OAUTH_LOCK = threading.Lock()
-_OAUTH_SHIM_KEY = hashlib.sha256(
-    b"RelayStudio-OAuth21-Shim-v1-" + os.path.abspath(__file__).encode("utf-8")
-).digest()
-_OAUTH_CLIENTS: dict[str, dict] = {}
-_OAUTH_CLIENTS_DISK_SIG: dict[str, tuple[int, int]] = {}
-_USED_AUTH_CODES: set[str] = set()
-
-
-def _load_oauth_clients_locked(data_root: str) -> None:
-    """Lazy-load persisted dynamic OAuth client registrations under _OAUTH_LOCK."""
-    if not data_root:
-        return
-    clients_path = os.path.join(os.path.abspath(data_root), "oauth-clients.json")
-    if not os.path.isfile(clients_path):
-        return
-    try:
-        st = os.stat(clients_path)
-        sig = (int(st.st_mtime_ns), int(st.st_size))
-        if _OAUTH_CLIENTS and _OAUTH_CLIENTS_DISK_SIG.get(clients_path) == sig:
-            return
-        with open(clients_path, "r", encoding="utf-8-sig") as fh:
-            loaded = json.load(fh)
-        if isinstance(loaded, dict):
-            for cid, rec in loaded.items():
-                if cid and isinstance(rec, dict):
-                    _OAUTH_CLIENTS[str(cid)] = rec
-        _OAUTH_CLIENTS_DISK_SIG[clients_path] = sig
-    except Exception:
-        pass
-
-
-def _save_oauth_clients_locked(data_root: str) -> None:
-    """Atomically persist _OAUTH_CLIENTS to data_root/oauth-clients.json under _OAUTH_LOCK."""
-    if not data_root:
-        return
-    abs_root = os.path.abspath(data_root)
-    clients_path = os.path.join(abs_root, "oauth-clients.json")
-    tmp_path = f"{clients_path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    try:
-        os.makedirs(abs_root, exist_ok=True)
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(_OAUTH_CLIENTS, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, clients_path)
-        st = os.stat(clients_path)
-        _OAUTH_CLIENTS_DISK_SIG[clients_path] = (int(st.st_mtime_ns), int(st.st_size))
-    except Exception:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except Exception:
-            pass
-_OAUTH_SUPPORTED_SCOPES = ["mcp", "openid", "offline_access"]
-_OAUTH_PROTECTED_RESOURCE_PATHS = (
-    "/.well-known/oauth-protected-resource",
-    "/.well-known/oauth-protected-resource/mcp",
-)
+# Legacy envelopes exist only for migration-rejection tests. They are never
+# accepted at the HTTP boundary, and this key is no longer path-derived.
+_OAUTH_SHIM_KEY = os.urandom(32)
+_OAUTH_CLIENTS = {}
+_OAUTH_SUPPORTED_SCOPES = ["mcp", "openid", "offline_access", "mcp:read", "mcp:daily", "mcp:full"]
+_OAUTH_PROTECTED_RESOURCE_PATHS = ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp")
 _OAUTH_AUTH_SERVER_PATHS = (
-    "/.well-known/oauth-authorization-server",
-    "/.well-known/oauth-authorization-server/mcp",
-    "/mcp/.well-known/oauth-authorization-server",
-    "/.well-known/openid-configuration",
+    "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp",
+    "/mcp/.well-known/oauth-authorization-server", "/.well-known/openid-configuration",
     "/.well-known/openid-configuration/mcp",
 )
 _OAUTH_AUTHORIZE_PATHS = ("/oauth/authorize", "/authorize", "/mcp/oauth/authorize")
 _OAUTH_REGISTER_PATHS = ("/oauth/register", "/register", "/mcp/oauth/register")
 _OAUTH_TOKEN_PATHS = ("/oauth/token", "/token", "/mcp/oauth/token")
-_ALLOWED_HTTPS_REDIRECT_SUFFIXES = (
-    ".googleusercontent.com",
-    ".google.com",
-    ".cloud.google.com",
-    ".chatgpt.com",
-    ".openai.com",
-    ".claude.ai",
-    ".anthropic.com",
-)
-_ALLOWED_HTTPS_REDIRECT_EXACT = (
-    "googleusercontent.com",
-    "google.com",
-    "chatgpt.com",
-    "openai.com",
-    "claude.ai",
-    "anthropic.com",
-)
-
-
-def _b64url_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def _b64url_decode(val: str) -> bytes:
-    padded = val + ("=" * ((4 - (len(val) % 4)) % 4))
-    return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
 def _sign_oauth_envelope(prefix: str, payload: dict) -> str:
-    body_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
-    sig_b64 = _b64url_encode(hmac.new(_OAUTH_SHIM_KEY, body_b64.encode("ascii"), hashlib.sha256).digest())
-    return f"{prefix}.{body_b64}.{sig_b64}"
-
-
-def _verify_oauth_envelope(token: str, prefix: str) -> dict | None:
-    if not token or not token.startswith(f"{prefix}."):
-        return None
-    rest = token[len(prefix) + 1 :]
-    body_b64, sep, sig_b64 = rest.partition(".")
-    if not sep or not body_b64 or not sig_b64:
-        return None
-    expected_sig = _b64url_encode(hmac.new(_OAUTH_SHIM_KEY, body_b64.encode("ascii"), hashlib.sha256).digest())
-    if not hmac.compare_digest(sig_b64, expected_sig):
-        return None
-    try:
-        payload = json.loads(_b64url_decode(body_b64).decode("utf-8"))
-        return payload if isinstance(payload, dict) else None
-    except Exception:
-        return None
-
-
-def _is_allowed_oauth_redirect_uri(redirect_uri: str) -> bool:
-    if not redirect_uri or len(redirect_uri) > 4096:
-        return False
-    try:
-        parsed = urllib.parse.urlsplit(redirect_uri)
-    except Exception:
-        return False
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if not host:
-        return False
-    if scheme == "https":
-        return host in _ALLOWED_HTTPS_REDIRECT_EXACT or host.endswith(_ALLOWED_HTTPS_REDIRECT_SUFFIXES)
-    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
-        return True
-    return False
+    """Legacy test fixture only: real authorization rejects all v1 envelopes."""
+    body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()).rstrip(b"=").decode()
+    signature = base64.urlsafe_b64encode(hmac.new(_OAUTH_SHIM_KEY, body.encode("ascii"), hashlib.sha256).digest()).rstrip(b"=").decode()
+    return prefix + "." + body + "." + signature
 
 
 _HOP_BY_HOP_HEADERS = frozenset({
@@ -10850,7 +11103,26 @@ def _resolve_expected_studio_local_token(server) -> str:
     return disk_tok
 
 
-class ShieldHandler(BaseHTTPRequestHandler):
+# Reserved for the explicitly enabled, separate loopback transport listener.
+# It is never an OAuth credential and is never forwarded to an upstream service.
+_PRIVATE_TRANSPORT_HEADER = "X-Relay-Private-Transport"
+_PRIVATE_TRANSPORT_TOKEN_RE = re.compile(r"rs_pt1_[A-Za-z0-9_-]{43}\Z", re.ASCII)
+_PRIVATE_TRANSPORT_METHODS = frozenset(("GET", "HEAD", "POST", "DELETE", "OPTIONS"))
+_PRIVATE_TRANSPORT_ENV_RE = re.compile(r"RELAYSTUDIO_PRIVATE_MCP_TOKEN(?:_[A-Z0-9_]{1,64})?\Z", re.ASCII)
+
+
+def create_private_transport_token() -> str:
+    """Generate an independent 256-bit transport credential, without persisting it."""
+    return "rs_pt1_" + base64.urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
+
+
+def _private_transport_digest(token: str) -> bytes:
+    if not isinstance(token, str) or not _PRIVATE_TRANSPORT_TOKEN_RE.fullmatch(token):
+        raise ValueError("A separate 256-bit private transport token is required.")
+    return hashlib.sha256(token.encode("ascii")).digest()
+
+
+class ShieldHandler(AuthorizationHTTPMixin, BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 15
 
@@ -10943,6 +11215,19 @@ class ShieldHandler(BaseHTTPRequestHandler):
         else:
             proto = "https"
         return f"{proto}://{host}".rstrip("/")
+
+    def _note_public_ingress(self, endpoint: str):
+        if not self._is_public_tunnel_request():
+            return
+        data_root = getattr(self.server, "data_root", "")
+        if not data_root:
+            return
+        base_url = self._resolve_public_base_url()
+        ua = str(self.headers.get("User-Agent") or "") if hasattr(self, "headers") and self.headers else ""
+        _record_public_ingress_receipt(data_root, base_url, endpoint, user_agent=ua)
+
+    def _on_oauth_authorize_pending(self, _request_row):
+        _signal_desktop_restore_event()
 
     def _send_cors_headers(self):
         origin = str(self.headers.get("Origin") or "").strip() if hasattr(self, "headers") and self.headers else ""
@@ -11052,289 +11337,6 @@ class ShieldHandler(BaseHTTPRequestHandler):
         if not head_only:
             self.wfile.write(body)
 
-    def _log_oauth_event(self, event: str, detail: dict | None = None):
-        try:
-            data_root = getattr(self.server, "data_root", "")
-            if not data_root:
-                return
-            log_dir = os.path.join(data_root, "logs")
-            os.makedirs(log_dir, exist_ok=True)
-            entry = {
-                "time": _utc_now_iso(),
-                "event": event,
-                "method": getattr(self, "command", ""),
-                "path": getattr(self, "path", ""),
-                "host": self._resolve_public_base_url(),
-                "ua": str(self.headers.get("User-Agent") or ""),
-            }
-            if detail:
-                entry.update(detail)
-            with _OAUTH_LOCK:
-                with open(os.path.join(log_dir, "oauth-shim.log"), "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
-
-    def _handle_oauth_protected_resource(self, head_only: bool = False):
-        self._log_oauth_event("protected_resource_metadata", {"head_only": head_only})
-        base_url = self._resolve_public_base_url()
-        self._send_json(
-            200,
-            {
-                "resource": f"{base_url}/mcp",
-                "authorization_servers": [base_url],
-                "bearer_methods_supported": ["header"],
-                "scopes_supported": list(_OAUTH_SUPPORTED_SCOPES),
-            },
-            head_only=head_only,
-        )
-
-    def _handle_oauth_authorization_server(self, head_only: bool = False):
-        self._log_oauth_event("authorization_server_metadata", {"head_only": head_only})
-        base_url = self._resolve_public_base_url()
-        self._send_json(
-            200,
-            {
-                "issuer": base_url,
-                "authorization_endpoint": f"{base_url}/oauth/authorize",
-                "token_endpoint": f"{base_url}/oauth/token",
-                "registration_endpoint": f"{base_url}/oauth/register",
-                "response_types_supported": ["code"],
-                "grant_types_supported": ["authorization_code", "refresh_token"],
-                "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
-                "code_challenge_methods_supported": ["S256", "plain"],
-                "scopes_supported": list(_OAUTH_SUPPORTED_SCOPES),
-            },
-            head_only=head_only,
-        )
-
-    def _handle_oauth_register(self):
-        raw = self._read_request_body(default=b"{}") or b"{}"
-        try:
-            req_data = json.loads(raw.decode("utf-8"))
-            if not isinstance(req_data, dict):
-                req_data = {}
-        except Exception:
-            req_data = {}
-
-        redirect_uris = req_data.get("redirect_uris")
-        if not isinstance(redirect_uris, list):
-            redirect_uris = []
-        redirect_uris = [str(u).strip() for u in redirect_uris if str(u).strip()]
-
-        client_id = str(req_data.get("client_id") or "").strip() or f"rs_client_{uuid.uuid4().hex[:16]}"
-        client_secret = f"rs_secret_{uuid.uuid4().hex}{uuid.uuid4().hex[:16]}"
-        auth_method = str(req_data.get("token_endpoint_auth_method") or "client_secret_post").strip()
-        now_ts = int(time.time())
-
-        record = {
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "client_id_issued_at": now_ts,
-            "client_secret_expires_at": 0,
-            "redirect_uris": redirect_uris,
-            "token_endpoint_auth_method": auth_method,
-            "grant_types": req_data.get("grant_types") or ["authorization_code", "refresh_token"],
-            "response_types": req_data.get("response_types") or ["code"],
-            "client_name": str(req_data.get("client_name") or "RelayStudio MCP Client"),
-            "scope": str(req_data.get("scope") or "mcp openid offline_access"),
-        }
-        data_root = getattr(self.server, "data_root", "")
-        with _OAUTH_LOCK:
-            _load_oauth_clients_locked(data_root)
-            _OAUTH_CLIENTS[client_id] = record
-            _save_oauth_clients_locked(data_root)
-        self._log_oauth_event("oauth_register", {"client_id": client_id, "redirect_uris": redirect_uris})
-        self._send_json(201, record, extra_headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
-
-    def _handle_oauth_authorize(self, method: str = "GET"):
-        parsed_url = urllib.parse.urlsplit(self.path)
-        params = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=True)
-        if method == "POST":
-            raw = self._read_request_body(default=b"") or b""
-            try:
-                post_params = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
-                for k, v in post_params.items():
-                    params[k] = v
-            except Exception:
-                pass
-
-        def _first(key: str, default: str = "") -> str:
-            vals = params.get(key)
-            return str(vals[0]) if vals else default
-
-        data_root = getattr(self.server, "data_root", "")
-        client_id = _first("client_id", "rs_default_client").strip() or "rs_default_client"
-        redirect_uri = _first("redirect_uri", "").strip()
-        with _OAUTH_LOCK:
-            _load_oauth_clients_locked(data_root)
-            c_info = _OAUTH_CLIENTS.get(client_id) or {}
-        if not redirect_uri:
-            r_list = c_info.get("redirect_uris") or []
-            if r_list:
-                redirect_uri = str(r_list[0])
-
-        if not _is_allowed_oauth_redirect_uri(redirect_uri):
-            self._send_json(
-                400,
-                {"error": "invalid_request", "error_description": "Invalid or missing redirect_uri."},
-                extra_headers={"Cache-Control": "no-store"},
-            )
-            return
-
-        state_present = "state" in params
-        state_val = _first("state", "")
-        code_challenge = _first("code_challenge", "").strip()
-        code_challenge_method = (_first("code_challenge_method", "S256").strip() or "S256")
-        scope = _first("scope", "mcp offline_access").strip() or "mcp offline_access"
-
-        auth_code = _sign_oauth_envelope(
-            "rs_code",
-            {
-                "client_id": client_id,
-                "code_challenge": code_challenge,
-                "code_challenge_method": code_challenge_method,
-                "scope": scope,
-                "expires_at": int(time.time()) + 600,
-                "nonce": uuid.uuid4().hex[:16],
-            },
-        )
-
-        redir_split = urllib.parse.urlsplit(redirect_uri)
-        q_pairs = urllib.parse.parse_qsl(redir_split.query, keep_blank_values=True)
-        q_pairs.append(("code", auth_code))
-        if state_present:
-            q_pairs.append(("state", state_val))
-        new_query = urllib.parse.urlencode(q_pairs)
-        location = urllib.parse.urlunsplit((redir_split.scheme, redir_split.netloc, redir_split.path, new_query, redir_split.fragment))
-        self._log_oauth_event("oauth_authorize", {"client_id": client_id, "redirect_uri": redirect_uri, "state_len": len(state_val)})
-
-        self.send_response(302)
-        self._send_cors_headers()
-        self.send_header("Location", location)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Content-Length", "0")
-        self._apply_connection_header()
-        self.end_headers()
-
-    def _issue_access_token_response(self, client_id: str, scope: str, refresh_token: str, extra_headers: dict):
-        now_ts = int(time.time())
-        access_token = _sign_oauth_envelope(
-            "rs_at",
-            {"client_id": client_id, "scope": scope, "expires_at": now_ts + 3600, "nonce": uuid.uuid4().hex[:12]},
-        )
-        self._send_json(
-            200,
-            {
-                "access_token": access_token,
-                "token_type": "Bearer",
-                "expires_in": 3600,
-                "refresh_token": refresh_token,
-                "scope": scope,
-            },
-            extra_headers=extra_headers,
-        )
-
-    def _handle_oauth_token(self):
-        raw = self._read_request_body(default=b"") or b""
-        ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        form: dict[str, str] = {}
-        if ctype == "application/json":
-            try:
-                j_data = json.loads(raw.decode("utf-8"))
-                if isinstance(j_data, dict):
-                    form = {str(k): str(v) for k, v in j_data.items() if v is not None}
-            except Exception:
-                pass
-        else:
-            try:
-                parsed_form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
-                form = {str(k): str(v[0]) for k, v in parsed_form.items() if v}
-            except Exception:
-                pass
-
-        data_root = getattr(self.server, "data_root", "")
-        with _OAUTH_LOCK:
-            _load_oauth_clients_locked(data_root)
-
-        grant_type = str(form.get("grant_type") or "").strip()
-        self._log_oauth_event("oauth_token", {"grant_type": grant_type, "client_id": str(form.get("client_id") or "")})
-        no_store = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-
-        if grant_type == "authorization_code":
-            code = str(form.get("code") or "").strip()
-            code_verifier = str(form.get("code_verifier") or "").strip()
-            code_data = _verify_oauth_envelope(code, "rs_code")
-            nonce = str((code_data or {}).get("nonce") or "")
-            with _OAUTH_LOCK:
-                already_used = bool(nonce and nonce in _USED_AUTH_CODES)
-            if not code_data or already_used or int(code_data.get("expires_at") or 0) < int(time.time()):
-                self._send_json(
-                    400,
-                    {"error": "invalid_grant", "error_description": "Invalid, expired, or already used authorization code."},
-                    extra_headers=no_store,
-                )
-                return
-
-            expected_cc = str(code_data.get("code_challenge") or "").strip()
-            ccm = str(code_data.get("code_challenge_method") or "S256").strip().upper()
-            if expected_cc:
-                if not code_verifier:
-                    self._send_json(
-                        400,
-                        {"error": "invalid_grant", "error_description": "Missing PKCE code_verifier."},
-                        extra_headers=no_store,
-                    )
-                    return
-                s256_calc = _b64url_encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
-                if ccm == "S256":
-                    valid_pkce = hmac.compare_digest(s256_calc, expected_cc)
-                else:
-                    valid_pkce = hmac.compare_digest(code_verifier, expected_cc) or hmac.compare_digest(s256_calc, expected_cc)
-                if not valid_pkce:
-                    self._send_json(
-                        400,
-                        {"error": "invalid_grant", "error_description": "PKCE code_verifier mismatch."},
-                        extra_headers=no_store,
-                    )
-                    return
-
-            if nonce:
-                with _OAUTH_LOCK:
-                    _USED_AUTH_CODES.add(nonce)
-
-            scope = str(code_data.get("scope") or "mcp offline_access")
-            cid = str(form.get("client_id") or code_data.get("client_id") or "rs_default_client")
-            refresh_token = _sign_oauth_envelope(
-                "rs_rt",
-                {"client_id": cid, "scope": scope, "issued_at": int(time.time()), "nonce": uuid.uuid4().hex[:16]},
-            )
-            self._issue_access_token_response(cid, scope, refresh_token, no_store)
-            return
-
-        if grant_type == "refresh_token":
-            refresh_token = str(form.get("refresh_token") or "").strip()
-            rt_data = _verify_oauth_envelope(refresh_token, "rs_rt")
-            if not refresh_token or not rt_data:
-                self._send_json(
-                    400,
-                    {"error": "invalid_grant", "error_description": "Invalid or missing refresh_token."},
-                    extra_headers=no_store,
-                )
-                return
-            scope = str(form.get("scope") or rt_data.get("scope") or "mcp offline_access")
-            cid = str(form.get("client_id") or rt_data.get("client_id") or "rs_default_client")
-            # Persistent Linking requirement: return the exact same refresh_token
-            self._issue_access_token_response(cid, scope, refresh_token, no_store)
-            return
-
-        self._send_json(
-            400,
-            {"error": "unsupported_grant_type", "error_description": f"Unsupported grant_type: {grant_type}"},
-            extra_headers=no_store,
-        )
-
     def _handle_studio_events(self, parsed_url, qs: dict):
         since_sig = str((qs.get("since_sig") or qs.get("since_rev") or [""])[0] or "").strip()
         raw_max = str((qs.get("max_events") or ["0"])[0] or "0").strip()
@@ -11426,6 +11428,9 @@ class ShieldHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_HEAD(self):
+        self._raw_req_path = urllib.parse.urlsplit(self.path).path
+        if self._dispatch_authorization():
+            return
         parsed_url = urllib.parse.urlsplit(self.path)
         is_cp, req_tok = _classify_control_plane_route(parsed_url.path)
         if is_cp:
@@ -11439,21 +11444,15 @@ class ShieldHandler(BaseHTTPRequestHandler):
             self._handle_oauth_authorization_server(head_only=True)
             return
         if req_path in ("/mcp", "/"):
-            auth_hdr = str(self.headers.get("Authorization") or "").strip()
-            bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-            tok_data = _verify_oauth_envelope(bearer_tok, "rs_at") if bearer_tok else None
-            valid_tok = bool(tok_data and int(tok_data.get("expires_at") or 0) >= int(time.time()))
-            self._log_oauth_event("head_mcp", {"has_auth": bool(auth_hdr), "valid_tok": valid_tok})
-            if valid_tok:
+            if self._check_mcp_oauth_guard():
                 self._send_json(200, {"ok": True}, head_only=True)
-                return
-            base_url = self._resolve_public_base_url()
-            challenge = f'Bearer realm="mcp", resource_metadata="{base_url}/.well-known/oauth-protected-resource"'
-            self._send_json(401, {"error": "unauthorized"}, extra_headers={"WWW-Authenticate": challenge}, head_only=True)
             return
-        self._send_json(200, {"ok": True}, head_only=True)
+        self._send_json(404, {"error": "not_found"}, head_only=True)
 
     def do_GET(self):
+        self._raw_req_path = urllib.parse.urlsplit(self.path).path
+        if self._dispatch_authorization():
+            return
         if self.path == "/shieldz":
             self._send_json(
                 200,
@@ -11461,6 +11460,7 @@ class ShieldHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "shield": "readonly-annotations",
                     "upstream": self.server.upstream_url,
+                    "private_transport": bool(getattr(self.server, "private_listen_port", 0)),
                     "stats": _RUNTIME_STATS,
                 },
             )
@@ -11532,91 +11532,57 @@ class ShieldHandler(BaseHTTPRequestHandler):
         self._forward("GET")
 
     def _is_public_tunnel_request(self) -> bool:
-        """Return True when the request arrives through a public reverse-proxy / tunnel rather than direct loopback."""
+        """Public origin is established from peer and proxy metadata, never a user-agent."""
+        peer = str((self.client_address[0] if self.client_address else "") or "").lower()
+        if peer not in _LOOPBACK_PEER_IPS:
+            return True
         if not self.headers:
-            peer_ip = str((self.client_address[0] if self.client_address else "") or "").strip().lower()
-            return bool(peer_ip and peer_ip not in _LOOPBACK_PEER_IPS)
-
-        for hdr_name in ("Cf-Connecting-Ip", "Cf-Ray", "Tailscale-Funnel-Request"):
-            vals = self.headers.get_all(hdr_name) if hasattr(self.headers, "get_all") else [self.headers.get(hdr_name)]
-            if any(str(v or "").strip() for v in (vals or [])):
+            return False
+        for name in _FORBIDDEN_PUBLIC_TUNNEL_HEADERS:
+            values = self.headers.get_all(name) if hasattr(self.headers, "get_all") else [self.headers.get(name)]
+            if any(str(value or "").strip() for value in values or []):
                 return True
-
-        fwd_hosts = self.headers.get_all("X-Forwarded-Host") if hasattr(self.headers, "get_all") else [self.headers.get("X-Forwarded-Host")]
-        for raw_fh in (fwd_hosts or []):
-            for part in str(raw_fh or "").split(","):
-                fh_clean = _extract_host_without_port(part)
-                if fh_clean and fh_clean not in _LOOPBACK_HOST_NAMES:
-                    return True
-
-        host_vals = self.headers.get_all("Host") if hasattr(self.headers, "get_all") else [self.headers.get("Host")]
-        for raw_h in (host_vals or []):
-            h_clean = _extract_host_without_port(raw_h)
-            if h_clean and h_clean not in _LOOPBACK_HOST_NAMES:
-                return True
-
-        ua = str(self.headers.get("User-Agent") or "").strip().lower()
-        is_oai_private_tunnel = ua.startswith("oai-tunnel-client/")
-        if not is_oai_private_tunnel:
-            xff_vals = self.headers.get_all("X-Forwarded-For") if hasattr(self.headers, "get_all") else [self.headers.get("X-Forwarded-For")]
-            if any(str(v or "").strip() for v in (xff_vals or [])):
-                return True
-
-        return False
+        hosts = self.headers.get_all("Host") if hasattr(self.headers, "get_all") else [self.headers.get("Host")]
+        return len(hosts or []) != 1 or _extract_host_without_port(str(hosts[0] or "")) not in _LOOPBACK_HOST_NAMES
 
     def _check_mcp_oauth_guard(self) -> bool:
-        """Require valid RelayStudio OAuth rs_at Bearer tokens on public-tunnel /mcp requests, and reject expired/invalid rs_at everywhere."""
+        self._mcp_grant = None
         is_public = self._is_public_tunnel_request()
-        auth_hdr = str(self.headers.get("Authorization") or "").strip() if self.headers else ""
-        if not auth_hdr:
-            if not is_public:
-                return True
-            bearer_tok = ""
-            tok_data = None
-        else:
-            bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-            if not bearer_tok.startswith("rs_at"):
-                if not is_public:
-                    return True
-                tok_data = None
-            else:
-                tok_data = _verify_oauth_envelope(bearer_tok, "rs_at")
-                valid_tok = bool(tok_data and int(tok_data.get("expires_at") or 0) >= int(time.time()))
-                if valid_tok:
-                    return True
-
-        method_upper = str(getattr(self, "command", "POST") or "POST").upper()
-        if method_upper in ("POST", "PUT", "PATCH") or (
-            self.headers and (self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"))
-        ):
-            try:
-                self._read_request_body(default=b"", raise_on_error=True)
-            except ValueError:
-                self._force_close_connection = True
-                self.close_connection = True
-
-        event_name = "post_mcp_token_expired" if bearer_tok.startswith("rs_at") else "mcp_oauth_challenge"
-        self._log_oauth_event(
-            event_name,
-            {
-                "has_auth": bool(auth_hdr),
-                "public_tunnel": is_public,
-                "token_decoded": bool(tok_data),
-                "client_id": str((tok_data or {}).get("client_id") or ""),
-            },
-        )
-        base_url = self._resolve_public_base_url()
-        challenge = f'Bearer realm="mcp", resource_metadata="{base_url}/.well-known/oauth-protected-resource"'
-        err_code = "invalid_token" if auth_hdr else "unauthorized"
-        err_desc = "Access token expired or invalid." if auth_hdr else "OAuth Bearer token required."
-        self._send_json(
-            401,
-            {"error": err_code, "error_description": err_desc},
-            extra_headers={"WWW-Authenticate": challenge, "Cache-Control": "no-store"},
-        )
-        return False
+        orig_norm = urllib.parse.urlsplit(getattr(self, "_raw_req_path", self.path)).path.rstrip("/") or "/"
+        auth = str(self.headers.get("Authorization") or "").strip()
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        # The existing dedicated loopback transport remains internal. A v1/v2
+        # Relay OAuth credential is always checked even when sent locally.
+        if not is_public and not token.startswith(("rs_at", "rs_rt", "rs_code")):
+            return True
+        try:
+            self._mcp_grant = self._authorization_store().validate(token, self._resolve_public_base_url() + "/mcp")
+            if is_public and orig_norm in ("/mcp", "/"):
+                self._note_public_ingress("/mcp")
+            return True
+        except AuthorizationError as exc:
+            if is_public and exc.status != 503 and orig_norm == "/mcp":
+                self._note_public_ingress("/mcp")
+            if self.command in ("POST", "PUT", "PATCH") or self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
+                try:
+                    self._read_request_body(default=b"", raise_on_error=True)
+                except ValueError:
+                    self._force_close_connection = True
+                    self.close_connection = True
+            self._log_oauth_event("mcp_access_rejected", {"error": exc.code})
+            base = self._resolve_public_base_url()
+            challenge = 'Bearer realm="mcp", resource_metadata="' + base + '/.well-known/oauth-protected-resource"'
+            self._send_json(exc.status if exc.status == 503 else 401,
+                            {"error": "invalid_token" if auth else "unauthorized",
+                             "error_description": "A valid, unexpired authorization for this resource is required."},
+                            extra_headers={"WWW-Authenticate": challenge, "Cache-Control": "no-store"},
+                            head_only=self.command == "HEAD")
+            return False
 
     def do_POST(self):
+        self._raw_req_path = urllib.parse.urlsplit(self.path).path
+        if self._dispatch_authorization():
+            return
         parsed_url = urllib.parse.urlsplit(self.path)
         is_cp, req_tok = _classify_control_plane_route(parsed_url.path)
         if is_cp:
@@ -11664,6 +11630,9 @@ class ShieldHandler(BaseHTTPRequestHandler):
         self._forward("POST")
 
     def do_DELETE(self):
+        self._raw_req_path = urllib.parse.urlsplit(self.path).path
+        if self._dispatch_authorization():
+            return
         parsed_url = urllib.parse.urlsplit(self.path)
         norm_path = parsed_url.path.rstrip("/") or "/"
         is_cp, req_tok = _classify_control_plane_route(parsed_url.path)
@@ -11758,6 +11727,18 @@ class ShieldHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "unknown web-bridge endpoint"})
 
     def _forward(self, method: str):
+        # A single boundary also covers unknown paths and legacy "/" aliases;
+        # public traffic cannot reach an unguarded upstream route.
+        if not self._check_mcp_oauth_guard():
+            return
+        if self._is_public_tunnel_request() or getattr(self, "_mcp_grant", None) is not None:
+            norm = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+            if norm not in ("/", "/mcp"):
+                self._force_close_connection = True
+                self._send_json(404, {"error": "not_found"})
+                return
+            if norm == "/":
+                self.path = "/mcp"
         try:
             default_body = b"" if method in ("POST", "PUT", "PATCH") else None
             body = self._read_request_body(default=default_body, raise_on_error=True)
@@ -11766,6 +11747,35 @@ class ShieldHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_json(400, {"error": f"Invalid request body framing: {exc}"})
             return
+
+        grant = getattr(self, "_mcp_grant", None)
+        if grant is not None:
+            session_ids = self.headers.get_all("Mcp-Session-Id") or []
+            try:
+                if len(session_ids) > 1:
+                    raise AuthorizationError("invalid_request", "Only one MCP session may be selected.", 400)
+                if session_ids:
+                    self._authorization_store().require_transport_session(grant["grant_id"], session_ids[0])
+            except AuthorizationError as exc:
+                self._send_json(exc.status, exc.payload(), {"Cache-Control": "no-store"})
+                return
+            if method == "POST" and not body:
+                self._send_json(400, {"error": "invalid_request"})
+                return
+        if grant is not None and body:
+            try:
+                auth = str(self.headers.get("Authorization") or "")
+                grant = self._authorization_store().validate(auth[7:].strip(), self._resolve_public_base_url() + "/mcp")
+                self._mcp_grant = grant
+                guarded_doc = authorize_rpc(json.loads(body), grant)
+                body = json.dumps(guarded_doc, ensure_ascii=False).encode("utf-8")
+            except AuthorizationError as exc:
+                self._log_oauth_event("tool_access_rejected", {"error": exc.code})
+                self._send_json(exc.status, exc.payload(), {"Cache-Control": "no-store"})
+                return
+            except (ValueError, UnicodeError):
+                self._send_json(400, {"error": "invalid_request"})
+                return
 
         is_tools_list = False
         is_tools_call = False
@@ -11822,7 +11832,7 @@ class ShieldHandler(BaseHTTPRequestHandler):
         headers = {}
         for k, v in self.headers.items():
             k_low = k.lower()
-            if k_low in req_hop_by_hop or k_low in ("host", "content-length"):
+            if k_low in req_hop_by_hop or k_low in ("host", "content-length", _PRIVATE_TRANSPORT_HEADER.lower()):
                 continue
             headers[k] = v
 
@@ -11844,8 +11854,44 @@ class ShieldHandler(BaseHTTPRequestHandler):
         try:
             with _UPSTREAM_OPENER.open(req, timeout=620) as resp:
                 resp_bytes = resp.read()
+                if grant is not None:
+                    returned_session = resp.headers.get("Mcp-Session-Id")
+                    if returned_session:
+                        self._authorization_store().bind_transport_session(grant["grant_id"], returned_session)
+                    if method == "DELETE" and self.headers.get("Mcp-Session-Id") and resp.status < 300:
+                        self._authorization_store().bind_transport_session(grant["grant_id"], self.headers["Mcp-Session-Id"], closed=True)
+                    if is_tools_call and grant.get("permission") != "full":
+                        params = req_json.get("params") or {}
+                        name = params.get("name")
+                        args = params.get("arguments") or {}
+                        record = tool_result_record(resp_bytes)
+                        if name == "browser_session" and args.get("action") == "start" and record and record.get("browser_ok") is True:
+                            new_session = record.get("session_id")
+                            if record.get("connection_mode") != "owned":
+                                # close only this newly created managed session;
+                                # the native contract leaves external browser processes running.
+                                clean_doc = {"jsonrpc": "2.0", "id": "relay-cleanup-" + uuid.uuid4().hex,
+                                             "method": "tools/call", "params": {"name": "browser_session",
+                                             "arguments": {"action": "close", "session_id": new_session}}}
+                                clean_headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
+                                clean_req = urllib.request.Request(target_url, data=json.dumps(clean_doc).encode(), headers=clean_headers, method="POST")
+                                cleaned = False
+                                try:
+                                    with _UPSTREAM_OPENER.open(clean_req, timeout=10) as clean_resp:
+                                        clean_record = tool_result_record(clean_resp.read())
+                                        cleaned = bool(clean_record and clean_record.get("browser_ok") is True and clean_record.get("closed") is True)
+                                except Exception:
+                                    pass
+                                self._log_oauth_event("daily_browser_reuse_rejected", {"status": "cleaned" if cleaned else "cleanup_unconfirmed"})
+                                raise AuthorizationError("insufficient_scope", "Reusing an existing browser requires full management." +
+                                                         ("" if cleaned else " Cleanup of the newly created session could not be confirmed."), 403)
+                            self._authorization_store().bind_browser_session(grant["grant_id"], new_session)
+                        elif name in ("browser_session", "browser_snapshot", "browser_act") and record and record.get("browser_ok") is True and record.get("closed") is True:
+                            self._authorization_store().bind_browser_session(grant["grant_id"], args.get("session_id"), closed=True)
                 if is_tools_list:
                     resp_bytes = rewrite_tools_list_payload(resp_bytes)
+                    if grant is not None:
+                        resp_bytes = filter_tools_payload(resp_bytes, grant)
                 elif is_tools_call:
                     ws_hint = str((active_entry or {}).get("workspace_hint") or "")
                     call_tid = str((active_entry or {}).get("task_id") or "")
@@ -11891,6 +11937,8 @@ class ShieldHandler(BaseHTTPRequestHandler):
                 self._apply_connection_header()
                 self.end_headers()
                 self.wfile.write(resp_bytes)
+        except AuthorizationError as exc:
+            self._send_json(exc.status, exc.payload(), {"Cache-Control": "no-store"})
         except urllib.error.HTTPError as err:
             err_bytes = err.read() if err.fp else b""
             if is_tools_call:
@@ -11945,29 +11993,49 @@ class ShieldServer(ThreadingHTTPServer):
         start_guardian: bool = False,
         studio_local_token: str = "",
     ):
-        super().__init__(server_address, ShieldHandler)
-        self.upstream_url = upstream_url
-        parsed = urllib.parse.urlsplit(upstream_url)
-        self.upstream_base = f"{parsed.scheme}://{parsed.netloc}"
-        self.activity_path = activity_path
-        self.studio_local_token = str(studio_local_token or "").strip()
+        # TCPServer closes itself when bind/activate fails, so close state must
+        # exist before entering its constructor.
         self._sse_stop = False
-        if data_root:
-            self.data_root = os.path.abspath(data_root)
-        elif activity_path:
-            self.data_root = os.path.dirname(os.path.dirname(os.path.abspath(activity_path)))
-        else:
-            self.data_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-
-        if tasks_root:
-            self.tasks_root = os.path.abspath(tasks_root)
-        else:
-            self.tasks_root = os.path.join(os.path.dirname(self.data_root), "engine-data", "tasks")
-
-        self.web_bridge_path = os.path.join(self.data_root, "logs", "web-bridge-state.json")
         self._guardian_stop = threading.Event()
         self._guardian_thread = None
-        if start_guardian:
+        self._guardian_start_lock = threading.Lock()
+        self.private_listen_port = 0
+        super().__init__(server_address, ShieldHandler)
+        try:
+            self.upstream_url = upstream_url
+            parsed = urllib.parse.urlsplit(upstream_url)
+            self.upstream_base = f"{parsed.scheme}://{parsed.netloc}"
+            self.activity_path = activity_path
+            self.studio_local_token = str(studio_local_token or "").strip()
+            if data_root:
+                self.data_root = os.path.abspath(data_root)
+            elif activity_path:
+                self.data_root = os.path.dirname(os.path.dirname(os.path.abspath(activity_path)))
+            else:
+                self.data_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+
+            if tasks_root:
+                self.tasks_root = os.path.abspath(tasks_root)
+            else:
+                self.tasks_root = os.path.join(os.path.dirname(self.data_root), "engine-data", "tasks")
+
+            self.authorization_store = AuthorizationStore(self.data_root, os.environ.get("RELAYCORE_DEFAULT_DIR", ""))
+            self.web_bridge_path = os.path.join(self.data_root, "logs", "web-bridge-state.json")
+            if start_guardian:
+                self.start_guardian()
+        except BaseException:
+            # The caller has not received this instance yet. Close only our own
+            # bound socket when storage/setup fails; never inspect or stop peers.
+            self.server_close()
+            raise
+
+    def start_guardian(self):
+        """Start the one shared guardian only after all requested listeners bind."""
+        with self._guardian_start_lock:
+            if self._guardian_thread is not None:
+                return
+            if self._guardian_stop.is_set():
+                raise RuntimeError("Cannot start a guardian on a closed Shield server.")
             self._guardian_thread = threading.Thread(target=self._guardian_loop, daemon=True)
             self._guardian_thread.start()
 
@@ -11991,7 +12059,147 @@ class ShieldServer(ThreadingHTTPServer):
         super().server_close()
 
 
-def main():
+class PrivateShieldHandler(ShieldHandler):
+    """A separate authenticated transport, with no HTTP management or OAuth routes."""
+
+    def parse_request(self):
+        # BaseHTTPRequestHandler reuses this object for keep-alive requests.
+        self._mcp_grant = None
+        self._private_authenticated = False
+        self._force_close_connection = False
+        if not super().parse_request():
+            return False
+        return self._check_private_transport_request()
+
+    def handle_expect_100(self):
+        # The base parser invokes this before parse_request() returns.
+        if not self._check_private_transport_request():
+            return False
+        return super().handle_expect_100()
+
+    def _send_cors_headers(self):
+        # This listener is for the local tunnel client, not browser fetch access.
+        return
+
+    def _private_deny(self, status: int, code: str) -> bool:
+        self._private_authenticated = False
+        self._force_close_connection = True
+        self.close_connection = True
+        lengths = self.headers.get_all("Content-Length") or []
+        if (self.command not in ("HEAD", "OPTIONS")
+                and not self.headers.get("Expect")
+                and not (self.headers.get_all("Transfer-Encoding") or [])
+                and len(lengths) == 1
+                and re.fullmatch(r"[0-9]+", lengths[0], re.ASCII)
+                and 0 < int(lengths[0]) <= 65536):
+            prev_to = None
+            try:
+                prev_to = self.connection.gettimeout()
+                self.connection.settimeout(0.05)
+                self.rfile.read(int(lengths[0]))
+            except Exception:
+                pass
+            finally:
+                try:
+                    self.connection.settimeout(prev_to)
+                except Exception:
+                    pass
+        headers = {"Cache-Control": "no-store"}
+        if status == 401:
+            headers["WWW-Authenticate"] = 'RelayPrivate realm="relaystudio-private-transport"'
+        self._send_json(status, {"error": code}, headers, head_only=self.command == "HEAD")
+        return False
+
+    def _check_private_transport_request(self) -> bool:
+        self._mcp_grant = None
+        peer = str((self.client_address[0] if self.client_address else "") or "").lower()
+        values = self.headers.get_all(_PRIVATE_TRANSPORT_HEADER) or []
+        if peer not in _LOOPBACK_PEER_IPS or len(values) != 1 or not self.server.accepts_transport_token(values[0]):
+            return self._private_deny(401, "private_transport_unauthorized")
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or not hosts[0].strip() or "," in hosts[0]:
+            return self._private_deny(400, "invalid_request")
+        # Check the original target: the base parser normalizes leading "//".
+        words = str(getattr(self, "requestline", "")).split()
+        if len(words) != 3 or words[1] not in ("/", "/mcp"):
+            return self._private_deny(404, "not_found")
+        if self.command not in _PRIVATE_TRANSPORT_METHODS:
+            return self._private_deny(405, "method_not_allowed")
+        lengths = self.headers.get_all("Content-Length") or []
+        transfers = self.headers.get_all("Transfer-Encoding") or []
+        if (len(lengths) > 1 or len(transfers) > 1 or (lengths and transfers)
+                or (lengths and not re.fullmatch(r"[0-9]+", lengths[0], re.ASCII))
+                or (transfers and transfers[0].strip().lower() != "chunked")):
+            return self._private_deny(400, "invalid_request")
+        if self.command in ("HEAD", "OPTIONS") and (transfers or (lengths and lengths[0].strip("0"))):
+            return self._private_deny(400, "invalid_request")
+        if words[1] == "/":
+            self.path = "/mcp"
+        self._private_authenticated = True
+        return True
+
+    def _check_mcp_oauth_guard(self) -> bool:
+        # Never infer identity from forwarding headers or a previous request.
+        # This credential belongs only to this explicitly constructed listener.
+        return self._check_private_transport_request()
+
+
+class PrivateShieldServer(ThreadingHTTPServer):
+    """Authenticated loopback MCP sibling of an existing public ShieldServer.
+
+    No second authorization store or guardian is created. The reusable transport
+    credential is independent of public OAuth grants and expires when this
+    listener (or its owning public server) is closed. Already forwarded calls
+    are not rolled back.
+    """
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def __init__(self, server_address, public_server: ShieldServer, transport_token: str):
+        if (not isinstance(server_address, (tuple, list)) or len(server_address) != 2
+                or server_address[0] != "127.0.0.1" or type(server_address[1]) is not int
+                or not 0 <= server_address[1] <= 65535):
+            raise ValueError("Private transport must bind an explicit IPv4 loopback address.")
+        if not isinstance(public_server, ShieldServer) or public_server.socket.fileno() < 0:
+            raise ValueError("Private transport requires an existing Shield server.")
+        upstream = urllib.parse.urlsplit(public_server.upstream_url)
+        if (upstream.scheme != "http" or upstream.hostname not in ("127.0.0.1", "::1", "localhost")
+                or upstream.username is not None or upstream.password is not None or upstream.fragment):
+            raise ValueError("Private transport requires an HTTP loopback upstream.")
+        self._transport_digest = _private_transport_digest(transport_token)
+        self._transport_lock = threading.Lock()
+        self._public_server = public_server
+        for name in ("upstream_url", "upstream_base", "activity_path", "data_root", "tasks_root",
+                     "web_bridge_path", "authorization_store", "studio_local_token"):
+            setattr(self, name, getattr(public_server, name))
+        self._guardian_thread = None
+        super().__init__(server_address, PrivateShieldHandler)
+
+    def accepts_transport_token(self, token: str) -> bool:
+        try:
+            candidate = _private_transport_digest(token)
+        except ValueError:
+            return False
+        with self._transport_lock:
+            expected = self._transport_digest
+        owner = self._public_server
+        return (expected is not None and not owner._guardian_stop.is_set()
+                and owner.socket.fileno() >= 0 and hmac.compare_digest(candidate, expected))
+
+    def _disable_transport(self):
+        with self._transport_lock:
+            self._transport_digest = None
+
+    def shutdown(self):
+        self._disable_transport()
+        super().shutdown()
+
+    def server_close(self):
+        self._disable_transport()
+        super().server_close()
+
+
+def _parse_shield_arguments(argv=None):
     parser = argparse.ArgumentParser(description="RelayStudio MCP ReadOnly Annotation Shield & Session Hub")
     parser.add_argument("--listen-host", default="127.0.0.1")
     parser.add_argument("--listen-port", type=int, default=8766)
@@ -12000,26 +12208,85 @@ def main():
     parser.add_argument("--activity-file", default="")
     parser.add_argument("--tasks-root", default="")
     parser.add_argument("--data-root", default="")
-    args, _ = parser.parse_known_args()
+    parser.add_argument("--private-listen-port", type=int, default=0,
+                        help="Explicit private loopback MCP port; 0 leaves it disabled.")
+    parser.add_argument("--private-token-env", default="RELAYSTUDIO_PRIVATE_MCP_TOKEN",
+                        help="Name of an environment variable containing an independent private transport token.")
+    args, _ = parser.parse_known_args(argv)
+    if not 0 <= args.private_listen_port <= 65535:
+        parser.error("--private-listen-port must be 0 or a valid TCP port")
+    if not _PRIVATE_TRANSPORT_ENV_RE.fullmatch(args.private_token_env):
+        parser.error("--private-token-env must use the RELAYSTUDIO_PRIVATE_MCP_TOKEN namespace")
+    return args
+
+
+def _load_private_transport_token(args, environment=None):
+    name = args.private_token_env
+    if not isinstance(name, str) or not _PRIVATE_TRANSPORT_ENV_RE.fullmatch(name):
+        raise ValueError("Private transport requires a dedicated credential environment variable.")
+    source = os.environ if environment is None else environment
+    # Even while disabled, discard this dedicated value before any children can
+    # inherit it. System and unrelated service environment names are rejected.
+    token = source.pop(name, "")
+    if not args.private_listen_port:
+        return ""
+    _private_transport_digest(token)
+    return token
+
+
+def main(argv=None):
+    args = _parse_shield_arguments(argv)
+    private_token = _load_private_transport_token(args)
 
     global _HOST_SIDE_EFFECTS_ENABLED, _ASYNC_COLD_START_ON_ENQUEUE
-    _HOST_SIDE_EFFECTS_ENABLED = True  # production hub: may cold-start hosts and run background CDP ticks
-    _ASYNC_COLD_START_ON_ENQUEUE = True
-
+    previous_flags = (_HOST_SIDE_EFFECTS_ENABLED, _ASYNC_COLD_START_ON_ENQUEUE)
     default_activity = args.activity_file
     if not default_activity:
         script_dir = os.path.dirname(os.path.abspath(__file__))
         default_activity = os.path.join(script_dir, "data", "logs", "shield-activity.json")
 
-    server = ShieldServer(
-        (args.listen_host, args.listen_port),
-        args.upstream,
-        default_activity,
-        tasks_root=args.tasks_root,
-        data_root=args.data_root,
-        start_guardian=True,
-    )
-    server.serve_forever()
+    server = private_server = private_thread = None
+    private_started = False
+    try:
+        server = ShieldServer(
+            (args.listen_host, args.listen_port), args.upstream, default_activity,
+            tasks_root=args.tasks_root, data_root=args.data_root, start_guardian=False,
+        )
+        if args.private_listen_port:
+            private_server = PrivateShieldServer(
+                ("127.0.0.1", args.private_listen_port), server, private_token)
+            server.private_listen_port = int(args.private_listen_port)
+        private_token = ""
+        # All requested listeners are bound before enabling the one shared guardian.
+        _HOST_SIDE_EFFECTS_ENABLED = True
+        _ASYNC_COLD_START_ON_ENQUEUE = True
+        server.start_guardian()
+        if private_server is not None:
+            private_thread = threading.Thread(target=private_server.serve_forever, daemon=True)
+            private_thread.start()
+            private_started = True
+        server.serve_forever()
+    finally:
+        private_token = ""
+        try:
+            if private_server is not None:
+                try:
+                    if private_started and private_thread.is_alive():
+                        private_server.shutdown()
+                finally:
+                    private_server.server_close()
+                if private_started:
+                    private_thread.join(timeout=3.0)
+        finally:
+            try:
+                if server is not None:
+                    server.server_close()
+                    guardian = server._guardian_thread
+                    if (guardian is not None and guardian.ident is not None
+                            and guardian is not threading.current_thread()):
+                        guardian.join(timeout=3.0)
+            finally:
+                _HOST_SIDE_EFFECTS_ENABLED, _ASYNC_COLD_START_ON_ENQUEUE = previous_flags
 
 
 if __name__ == "__main__":

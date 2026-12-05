@@ -1,14 +1,22 @@
 import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useId, useRef, useState } from 'preact/hooks';
 import type {
+  BrowserProfileOption,
   GitCommitItem,
   HostInfraBundle,
+  OAuthGrantLifetime,
+  OAuthPermissionLevel,
+  PendingOAuthRequest,
   QueuedMessageItem,
   StudioSessionCard,
 } from '../types/contracts';
-import { hostRpc } from '../services/hostBridge';
+import { friendlyHostError, hostRpc } from '../services/hostBridge';
 import { postStudioAction } from '../services/studioHub';
-import { formatProviderBadge, formatShortCarrier } from '../utils/formatters';
+import {
+  formatOAuthPlatformLabel,
+  formatProviderBadge,
+  formatShortCarrier,
+} from '../utils/formatters';
 
 /**
  * Coordinate-based light-dismiss fallback hook for `<dialog>` runtimes where
@@ -201,7 +209,7 @@ export function ArchiveDialog({
       onRestoreAndOpen(card.SessionKey);
       onToast(`已将「${card.Title || card.ShortTitle || card.SessionKey}」还原至工作台`, 'success');
     } catch (err) {
-      onToast(`还原失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      onToast(friendlyHostError(err, '还原失败'), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -217,7 +225,7 @@ export function ArchiveDialog({
       onRefreshSnapshot();
       onToast('已一键清空全部归档记录', 'info');
     } catch (err) {
-      onToast(`清空失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      onToast(friendlyHostError(err, '清空失败'), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -442,7 +450,7 @@ export function SentHistoryDialog({
       onRefreshSnapshot();
       onToast('已撤回排队中的待发指令', 'info');
     } catch (err) {
-      onToast(`撤回失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      onToast(friendlyHostError(err, '撤回失败'), 'error');
     } finally {
       setBusyMsgId(null);
     }
@@ -458,7 +466,7 @@ export function SentHistoryDialog({
       await hostRpc('copy_clipboard', { text: fullText });
       onToast('已复制完整指令到剪贴板', 'success');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     }
   };
 
@@ -1029,6 +1037,238 @@ export function LiveHandoverConfirmDialog({
               onClick={() => choose('cancel')}
             >
               取消（保留当前输入草稿）
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </dialog>
+  );
+}
+
+export interface OAuthConsentDialogProps {
+  open: boolean;
+  request: PendingOAuthRequest | null;
+  browserProfiles: BrowserProfileOption[];
+  defaultBrowserProfile?: string;
+  busy?: boolean;
+  onAllow: (opts: {
+    permission: OAuthPermissionLevel;
+    lifetime: OAuthGrantLifetime;
+    browserTarget: string;
+    copyOnly: boolean;
+  }) => void;
+  onDeny: () => void;
+}
+
+export function OAuthConsentDialog({
+  open,
+  request,
+  browserProfiles,
+  defaultBrowserProfile,
+  busy = false,
+  onAllow,
+  onDeny,
+}: OAuthConsentDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const [permission, setPermission] = useState<OAuthPermissionLevel>('read');
+  const [lifetime, setLifetime] = useState<OAuthGrantLifetime>('7d');
+  const [browserTarget, setBrowserTarget] = useState<string>('__system_default__');
+  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+
+  const webBrowserProfiles = (browserProfiles || []).filter(
+    (b) => b.Id && !b.Id.trim().toLowerCase().startsWith('desktop:')
+  );
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && request) {
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          // Ignore if already open
+        }
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [open, request]);
+
+  useEffect(() => {
+    if (!request) return;
+    setPermission('read');
+    setLifetime('7d');
+    setBrowserTarget('__system_default__');
+    setNowSec(Math.floor(Date.now() / 1000));
+  }, [request?.request_id]);
+
+  useEffect(() => {
+    if (!open || !request) return;
+    const tid = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(tid);
+  }, [open, request?.request_id]);
+
+  const remainSec = request
+    ? Math.max(0, Math.round(Number(request.expires_at || 0) - nowSec))
+    : 0;
+  const platName = formatOAuthPlatformLabel(request?.platform);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="studio-dialog sz-oauth"
+      aria-labelledby={titleId}
+      onCancel={(e) => {
+        // Require explicit Allow or Deny so Escape/backdrop cannot accidentally drop security consent.
+        e.preventDefault();
+      }}
+    >
+      {open && request ? (
+        <div className="oauth-consent-body">
+          <div className="oauth-consent-head">
+            <span className="oauth-plat-pill">{platName}</span>
+            <h2 id={titleId} className="ed-handover-title">
+              是否允许外部网页连接本机工作区？
+            </h2>
+          </div>
+
+          <p className="ed-handover-desc">
+            检测到外部网页应用正在请求接入你的 RelayStudio 本地工具能力，请核对来源后选择权限与有效时长：
+          </p>
+
+          <div className="oauth-consent-facts">
+            <div className="oauth-fact-row">
+              <span className="oauth-fact-label">申请应用</span>
+              <span className="oauth-fact-value">
+                {request.client_name || `${platName} 网页应用`}
+              </span>
+            </div>
+            <div className="oauth-fact-row">
+              <span className="oauth-fact-label">客户端标识</span>
+              <span className="oauth-fact-value selectable-copy" title={request.client_id}>
+                {request.client_id}
+              </span>
+            </div>
+            <div className="oauth-fact-row">
+              <span className="oauth-fact-label">接入入口</span>
+              <span className="oauth-fact-value selectable-copy" title={request.resource}>
+                {request.resource}
+              </span>
+            </div>
+            <div className="oauth-fact-row">
+              <span className="oauth-fact-label">请求有效期</span>
+              <span className="oauth-fact-value">
+                {remainSec > 0 ? `剩余 ${remainSec} 秒` : '即将过期（请尽快确认）'}
+              </span>
+            </div>
+          </div>
+
+          <div className="oauth-consent-controls">
+            <label className="oauth-field">
+              <span className="oauth-field-label">授权范围</span>
+              <select
+                className="gs-input oauth-select"
+                value={permission}
+                disabled={busy}
+                onChange={(e) =>
+                  setPermission((e.currentTarget as HTMLSelectElement).value as OAuthPermissionLevel)
+                }
+              >
+                <option value="read">只读查看（仅查看状态与记录 · 推荐）</option>
+                <option value="daily">常规辅助（读取进度与提交任务）</option>
+                <option value="full">完整操作（含控制工作流与连接设置）</option>
+              </select>
+            </label>
+
+            <label className="oauth-field">
+              <span className="oauth-field-label">有效时长</span>
+              <select
+                className="gs-input oauth-select"
+                value={lifetime}
+                disabled={busy}
+                onChange={(e) =>
+                  setLifetime((e.currentTarget as HTMLSelectElement).value as OAuthGrantLifetime)
+                }
+              >
+                <option value="connection">仅本次连接</option>
+                <option value="1h">1 小时</option>
+                <option value="24h">24 小时</option>
+                <option value="7d">7 天（推荐）</option>
+                <option value="long_term">长期有效</option>
+              </select>
+            </label>
+
+            <details key={request.request_id} className="oauth-advanced-fold">
+              <summary className="oauth-advanced-summary">
+                高级选项：指定其他浏览器窗口继续完成
+              </summary>
+              <label className="oauth-field">
+                <span className="oauth-field-label">继续完成授权的浏览器</span>
+                <select
+                  className="gs-input oauth-select"
+                  value={browserTarget}
+                  disabled={busy}
+                  onChange={(e) =>
+                    setBrowserTarget((e.currentTarget as HTMLSelectElement).value)
+                  }
+                >
+                  <option value="__system_default__">
+                    系统默认浏览器（推荐 · 直接回到发起连接页）
+                  </option>
+                  {webBrowserProfiles.map((b) => (
+                    <option key={b.Id} value={b.Id}>
+                      {b.Label || formatShortCarrier(b.Id)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </details>
+          </div>
+
+          <div className="ed-handover-stack">
+            <button
+              type="button"
+              className="ed-handover-btn is-primary"
+              disabled={busy}
+              onClick={() =>
+                onAllow({
+                  permission,
+                  lifetime,
+                  browserTarget,
+                  copyOnly: false,
+                })
+              }
+            >
+              {busy ? '正在提交授权…' : '允许并继续完成连接'}
+            </button>
+
+            <button
+              type="button"
+              className="ed-handover-btn is-neutral"
+              disabled={busy}
+              onClick={() =>
+                onAllow({
+                  permission,
+                  lifetime,
+                  browserTarget,
+                  copyOnly: true,
+                })
+              }
+            >
+              允许并仅复制返回链接
+            </button>
+
+            <button
+              type="button"
+              className="ed-handover-btn is-danger"
+              disabled={busy}
+              onClick={onDeny}
+            >
+              拒绝此次连接
             </button>
           </div>
         </div>

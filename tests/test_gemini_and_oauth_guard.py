@@ -21,6 +21,10 @@ if REPO_ROOT not in sys.path:
 
 import McpReadOnlyShield as shield
 
+# These fixtures authorize only the disposable test store, never the active host.
+sys.path.insert(0, os.path.dirname(__file__))
+from test_relay_authorization import AuthorizationStore, issue_grant
+
 
 def _pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -140,21 +144,21 @@ class GeminiAndOAuthGuardTest(unittest.TestCase):
 
     def test_01_public_tunnel_mcp_oauth_guard_matrix_and_keepalive_safety(self):
         mcp_payload = json.dumps({"jsonrpc": "2.0", "id": "t1", "method": "tools/list", "params": {}}).encode("utf-8")
-        valid_tok = shield._sign_oauth_envelope(
+        resource = "https://studio.tail9988.ts.net/mcp"
+        store = self.shield_srv.authorization_store
+        historical_store = AuthorizationStore(self.data_root, store.workspace_root, clock=lambda: time.time() - 3600)
+        _, expired, _, _ = issue_grant(historical_store, permission="full", resource=resource)
+        _, approved, _, _ = issue_grant(store, permission="full", resource=resource)
+        valid_tok = approved["access_token"]
+        expired_tok = expired["access_token"]
+        refresh_tok = approved["refresh_token"]
+        legacy_tok = shield._sign_oauth_envelope(
             "rs_at",
-            {"client_id": "rs_client_ok", "scope": "mcp", "expires_at": int(time.time()) + 3600, "nonce": "n1"},
-        )
-        expired_tok = shield._sign_oauth_envelope(
-            "rs_at",
-            {"client_id": "rs_client_ok", "scope": "mcp", "expires_at": int(time.time()) - 60, "nonce": "n2"},
-        )
-        refresh_tok = shield._sign_oauth_envelope(
-            "rs_rt",
-            {"client_id": "rs_client_ok", "scope": "mcp", "expires_at": int(time.time()) + 3600, "nonce": "n3"},
+            {"client_id": "rs_client_old", "scope": "mcp", "expires_at": int(time.time()) + 3600, "nonce": "legacy"},
         )
         tampered_tok = valid_tok[:-4] + ("AAAA" if valid_tok[-4:] != "AAAA" else "BBBB")
 
-        # 1. Loopback & OpenAI private tunnel-client requests without Authorization MUST pass (200 OK)
+        # 1. Genuine loopback requests pass; the User-Agent is not an authentication credential.
         for local_hdrs in (
             {"Host": f"127.0.0.1:{self.shield_port}", "Content-Type": "application/json"},
             {"Host": f"localhost:{self.shield_port}", "Content-Type": "application/json"},
@@ -239,6 +243,7 @@ class GeminiAndOAuthGuardTest(unittest.TestCase):
                 f"Bearer {refresh_tok}",
                 f"Bearer {expired_tok}",
                 f"Bearer {tampered_tok}",
+                f"Bearer {legacy_tok}",
                 "Basic dXNlcjpwYXNz",
             ):
                 st_bad, hdrs_bad, _ = self._raw_http(

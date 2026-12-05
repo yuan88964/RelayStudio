@@ -18,6 +18,163 @@ function Assert([bool]$Condition,[string]$Message) { if (-not $Condition) { thro
 
 function Assert-Throws([scriptblock]$Action,[string]$Message) { $thrown=$false;try { & $Action | Out-Null }catch { $thrown=$true }; Assert $thrown $Message }
 
+function Invoke-Ps51HardeningRegressionTests {
+    param([string]$SuiteRoot)
+    [IO.Directory]::CreateDirectory($SuiteRoot) | Out-Null
+
+    # 1. A3 / A6: Native CLI stderr output under $ErrorActionPreference = 'Stop' + UTF-8 Chinese stdout/stderr
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Stop'
+    try {
+        $psExe = if ($PSVersionTable.PSEdition -eq 'Core') {
+            (Get-Process -Id $PID).Path
+        } else {
+            Join-Path $PSHome 'powershell.exe'
+        }
+        $inlineUtf8Cmd = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding(`$false); [Console]::Out.WriteLine('jury 布 — 标准输出'); [Console]::Error.WriteLine('jury 布 — 错误告警'); exit 7"
+        $natRes = Invoke-NativeCommand -FilePath $psExe -ArgumentList @('-NoProfile', '-Command', $inlineUtf8Cmd) -TimeoutMs 10000
+        Assert (-not $natRes.TimedOut -and $natRes.ExitCode -eq 7 -and $natRes.StdOut.Trim() -eq 'jury 布 — 标准输出' -and $natRes.StdErr.Trim() -eq 'jury 布 — 错误告警') "Invoke-NativeCommand captures UTF-8 Chinese stdout/stderr and non-zero exit code without throwing under Stop (exit=$($natRes.ExitCode), out=$($natRes.StdOut.Trim()), err=$($natRes.StdErr.Trim()))"
+
+        $tsStderrCmd = Join-Path $SuiteRoot 'fake-tailscale-stderr.cmd'
+        Write-Utf8File -Path $tsStderrCmd -Text "@echo off`r`necho WARN: tailscale stderr diagnostic 1>&2`r`nif `"%~1`"==`"status`" (`r`n  echo {`"BackendState`":`"Running`",`"Self`":{`"DNSName`":`"ps51-stderr-box.tail9999.ts.net.`"}}`r`n  exit /b 0`r`n)`r`nexit /b 0`r`n"
+        $tsUrlFromStderrCli = Get-TailscaleFunnelSelfUrl -TailscalePath $tsStderrCmd
+        Assert ($tsUrlFromStderrCli -eq 'https://ps51-stderr-box.tail9999.ts.net/mcp') "Get-TailscaleFunnelSelfUrl succeeds cleanly when Tailscale CLI writes to stderr under Stop (actual=$tsUrlFromStderrCli)"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    # 2. A5: UTF-8 Chinese tunnel.out.log >2MB read/trim/rewrite round-trip without GBK mojibake ("甯?") or BOM
+    $logDir = Join-Path $SuiteRoot 'utf8-log'
+    [IO.Directory]::CreateDirectory($logDir) | Out-Null
+    $tunnelLog = Join-Path $logDir 'tunnel.out.log'
+    $sampleLine = '{"time":"2026-11-12T15:00:00Z","level":"INFO","msg":"jury 布 — 隧道已连接","seq":'
+    $sb = New-Object System.Text.StringBuilder (2300000)
+    $lineIdx = 0
+    while ($sb.Length -lt 2200000) {
+        [void]$sb.Append($sampleLine).Append($lineIdx).Append("}`r`n")
+        $lineIdx++
+    }
+    Write-Utf8File -Path $tunnelLog -Text $sb.ToString()
+    $lenBeforeTrim = (Get-Item -LiteralPath $tunnelLog).Length
+    [void](Limit-Utf8LogFile -Path $tunnelLog -MaxBytes 2MB -TailCount 5000)
+    $trimmedBytes = [IO.File]::ReadAllBytes($tunnelLog)
+    $trimmedHasBom = ($trimmedBytes.Length -ge 3 -and $trimmedBytes[0] -eq 0xEF -and $trimmedBytes[1] -eq 0xBB -and $trimmedBytes[2] -eq 0xBF)
+    $trimmedTail = @(Read-Utf8TailLines -Path $tunnelLog -Count 20)
+    $corruptChar = [string][char]0xFFFD
+    Assert ($lenBeforeTrim -gt 2MB -and $trimmedBytes.Length -lt 2MB -and (-not $trimmedHasBom) -and $trimmedTail.Count -eq 20 -and ($trimmedTail[-1] -match 'jury 布 — 隧道已连接') -and ($trimmedTail[-1] -notmatch '甯') -and (-not $trimmedTail[-1].Contains($corruptChar))) 'Limit-Utf8LogFile + Read-Utf8TailLines preserves UTF-8 Chinese characters ("jury 布 — 隧道已连接") without GBK mojibake or BOM'
+
+    # 3. A4: ISO 'Z' timestamp freshness check parity across PS 5.1 & PS 7
+    $freshIsoUtc = (Get-Date).ToUniversalTime().ToString('o')
+    $staleIsoUtc = (Get-Date).ToUniversalTime().AddMinutes(-10).ToString('o')
+    $parsedIsoObj = ConvertFrom-JsonCompat -Json (@{ LastCheckedUtc = $freshIsoUtc; StaleUtc = $staleIsoUtc } | ConvertTo-Json -Depth 5)
+    Assert ($parsedIsoObj.LastCheckedUtc -is [string] -and $parsedIsoObj.LastCheckedUtc -eq $freshIsoUtc) 'ConvertFrom-JsonCompat keeps ISO-8601 Z timestamps as [string] in both PS 5.1 and PS 7'
+    $dtoFromIso = ConvertTo-InvariantDateTimeOffset $parsedIsoObj.LastCheckedUtc
+    $utcDateTimeObj = (Get-Date).ToUniversalTime()
+    $unspecDateTimeObj = [DateTime]::SpecifyKind($utcDateTimeObj, [DateTimeKind]::Unspecified)
+    $dtoFromUtcDt = ConvertTo-InvariantDateTimeOffset $utcDateTimeObj
+    $dtoFromUnspecDt = ConvertTo-InvariantDateTimeOffset $unspecDateTimeObj
+    Assert ($null -ne $dtoFromIso -and [Math]::Abs(([DateTimeOffset]::UtcNow - $dtoFromIso).TotalSeconds) -lt 30 -and $dtoFromUtcDt.UtcTicks -eq $dtoFromUnspecDt.UtcTicks) 'ConvertTo-InvariantDateTimeOffset parses ISO Z string and Utc/Unspecified DateTime values identically'
+
+    $isoCtx = New-ConnectionContext -DataRoot (Join-Path $SuiteRoot 'iso-freshness-ctx') -Isolated
+    $probeHits = 0
+    $fakeTsOk = Join-Path $SuiteRoot 'fake-ts-fresh.cmd'
+    Write-Utf8File -Path $fakeTsOk -Text "@echo off`r`nif `"%~1`"==`"status`" (`r`n  echo {`"BackendState`":`"Running`",`"Self`":{`"DNSName`":`"iso-fresh.tail9999.ts.net.`"}}`r`n  exit /b 0`r`n)`r`nexit /b 0`r`n"
+    try {
+        Set-PublicMcpEdgeProbeOverride ({
+            param($Url, $ProbeCtx, $TimeoutMs, $SlowThresholdMs)
+            $script:isoProbeCounter++
+            return [pscustomobject]@{ Reachable = $true; Phase = 'Online'; PublicRttMs = 18; IngressIp = '203.0.113.55' }
+        })
+        $script:isoProbeCounter = 0
+        $firstStart = Start-PublicMcpTunnel -Context $isoCtx -FixedDomain 'https://iso-fresh.tail9999.ts.net' -TailscalePath $fakeTsOk
+        $hitsAfterFirst = $script:isoProbeCounter
+        $secondStart = Start-PublicMcpTunnel -Context $isoCtx -FixedDomain 'https://iso-fresh.tail9999.ts.net' -TailscalePath $fakeTsOk
+        $hitsAfterFreshShortCircuit = $script:isoProbeCounter
+
+        # Rewrite public-mcp-tunnel.json with stale >120s LastCheckedUtc and clear in-memory caches
+        $mcpJsonPath = Join-Path $isoCtx.DataRoot 'public-mcp-tunnel.json'
+        $mcpSaved = ConvertFrom-JsonCompat -Json (Read-Utf8File -Path $mcpJsonPath)
+        $mcpSaved.LastCheckedUtc = $staleIsoUtc
+        Write-Utf8File -Path $mcpJsonPath -Text (ConvertTo-Json -InputObject $mcpSaved -Depth 10)
+        [IO.File]::SetLastWriteTimeUtc($mcpJsonPath, [DateTime]::UtcNow.AddSeconds(2))
+        Clear-PublicMcpTunnelLogCache
+        $thirdStart = Start-PublicMcpTunnel -Context $isoCtx -FixedDomain 'https://iso-fresh.tail9999.ts.net' -TailscalePath $fakeTsOk
+        $hitsAfterStale = $script:isoProbeCounter
+        Assert ($firstStart.Running -and $hitsAfterFirst -eq 1 -and $hitsAfterFreshShortCircuit -eq 1 -and $thirdStart.Running -and $hitsAfterStale -eq 2) "Start-PublicMcpTunnel LastCheckedUtc ISO freshness short-circuits when fresh ($hitsAfterFreshShortCircuit) and re-probes when stale ($hitsAfterStale)"
+    } finally {
+        Set-PublicMcpEdgeProbeOverride $null
+        Stop-PublicMcpTunnel $isoCtx
+    }
+
+    # 4. A8: Get-ConnectionSignature depth>2 non-truncation & cross-engine canonical hash determinism
+    $deepSettingsA = [pscustomobject]([ordered]@{
+        tunnel_id = 'tunnel_0123456789abcdef0123456789abcdef'
+        nested    = [pscustomobject]([ordered]@{
+            level2 = [pscustomobject]([ordered]@{
+                level3 = [pscustomobject]([ordered]@{
+                    leaf = 'jury 布 <alpha> & "1"'
+                    arr  = @(1, [pscustomobject]@{ deep4 = 'v1' })
+                })
+            })
+        })
+    })
+    $deepSettingsB = [pscustomobject]([ordered]@{
+        tunnel_id = 'tunnel_0123456789abcdef0123456789abcdef'
+        nested    = [pscustomobject]([ordered]@{
+            level2 = [pscustomobject]([ordered]@{
+                level3 = [pscustomobject]([ordered]@{
+                    leaf = 'jury 布 <alpha> & "1"'
+                    arr  = @(1, [pscustomobject]@{ deep4 = 'v2-mutated' })
+                })
+            })
+        })
+    })
+    $deepSettingsReordered = [pscustomobject]([ordered]@{
+        nested    = [pscustomobject]([ordered]@{
+            level2 = [pscustomobject]([ordered]@{
+                level3 = [pscustomobject]([ordered]@{
+                    arr  = @(1, [pscustomobject]@{ deep4 = 'v1' })
+                    leaf = 'jury 布 <alpha> & "1"'
+                })
+            })
+        })
+        tunnel_id = 'tunnel_0123456789abcdef0123456789abcdef'
+    })
+    $sigA = Get-ConnectionSignature $deepSettingsA 'http://127.0.0.1:8766/mcp'
+    $sigB = Get-ConnectionSignature $deepSettingsB 'http://127.0.0.1:8766/mcp'
+    $sigReordered = Get-ConnectionSignature $deepSettingsReordered 'http://127.0.0.1:8766/mcp'
+    $expectedCanonical = '{"nested":{"level2":{"level3":{"arr":[1,{"deep4":"v1"}],"leaf":"jury 布 <alpha> & \"1\""}}},"tunnel_id":"tunnel_0123456789abcdef0123456789abcdef"}|http://127.0.0.1:8766/mcp'
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $expectedSig = [Convert]::ToBase64String($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($expectedCanonical)))
+    } finally {
+        $sha.Dispose()
+    }
+    Assert ($sigA -ne $sigB -and $sigA -eq $sigReordered -and $sigA -eq $expectedSig) "Get-ConnectionSignature hashes depth>4 nested mutations without truncation and produces engine-identical canonical SHA-256 ($sigA)"
+
+    # 5. A4 / A17: Case-duplicate JSON key tolerance (settings.json + credential-profiles.json) & Add-CustomCliAgent -Args
+    $dupCtx = New-ConnectionContext -DataRoot (Join-Path $SuiteRoot 'case-dup-data') -Isolated
+    [IO.Directory]::CreateDirectory($dupCtx.DataRoot) | Out-Null
+    $dupSettingsRaw = '{"schema_version":1,"tunnel_id":"tunnel_fedcba9876543210fedcba9876543210","Tunnel_Id":"tunnel_0123456789abcdef0123456789abcdef","shield_port":8799,"Shield_Port":8766,"readonly_shield":true}'
+    Write-Utf8File -Path $dupCtx.SettingsPath -Text $dupSettingsRaw
+    $loadedDupSettings = Read-ConnectionSettings $dupCtx
+    Assert ($loadedDupSettings.tunnel_id -eq 'tunnel_fedcba9876543210fedcba9876543210' -and [int]$loadedDupSettings.shield_port -eq 8799) 'Read-ConnectionSettings tolerates case-duplicate keys in settings.json via ConvertFrom-JsonCompat identically across PS 5.1 and PS 7'
+
+    $dupProfilesPath = Join-Path $dupCtx.DataRoot 'credential-profiles.json'
+    $dupProfilesRaw = '{"schema_version":2,"enabled_platforms":["chatgpt","claude"],"Enabled_Platforms":["chatgpt"],"active_profile_by_platform":{"chatgpt":"prof_chatgpt_default","claude":"prof_claude_dup"},"profiles":[{"id":"prof_claude_dup","platform":"claude","name":"Claude双引擎容错号","Name":"旧名称","base_url":"https://dup-claude.tail9999.ts.net/mcp","key_file":""}]}'
+    Write-Utf8File -Path $dupProfilesPath -Text $dupProfilesRaw
+    $loadedDupProfiles = Get-ConnectionProfiles $dupCtx $loadedDupSettings
+    $claudeDupProf = $loadedDupProfiles.Profiles | Where-Object { $_.Id -eq 'prof_claude_dup' } | Select-Object -First 1
+    Assert (@($loadedDupProfiles.EnabledPlatforms) -contains 'claude' -and $null -ne $claudeDupProf -and $claudeDupProf.Name -eq 'Claude双引擎容错号') 'Get-ConnectionProfiles tolerates case-duplicate keys in credential-profiles.json via ConvertFrom-JsonCompat'
+
+    $fakeCustomCli = Join-Path $SuiteRoot 'my-custom-agent.cmd'
+    Write-Utf8File -Path $fakeCustomCli -Text "@echo off`r`nexit /b 0`r`n"
+    $addedCli = Add-CustomCliAgent -Context $dupCtx -CommandPath $fakeCustomCli -DisplayName 'Custom ACP CLI' -Args @('--acp', '--utf8')
+    $reloadedAfterCli = Read-ConnectionSettings $dupCtx
+    $savedCustomCli = @($reloadedAfterCli.custom_cli_agents) | Where-Object { $_.id -eq $addedCli.AddedAgent.id } | Select-Object -First 1
+    Assert ($null -ne $savedCustomCli -and (@($savedCustomCli.args) -join '|') -eq '--acp|--utf8') 'Add-CustomCliAgent [CmdletBinding()] + [Alias("Args")] binds -Args cleanly without colliding with automatic $args'
+}
+
 function Invoke-UnifiedPublicTunnelPoolAndEnvTests {
     param([string]$SuiteRoot, [string]$RepoRoot)
 
@@ -119,7 +276,7 @@ function Invoke-UnifiedPublicTunnelPoolAndEnvTests {
     $savedNoUrlCf = Save-PublicTunnelItem -Context $poolCtx -Name '缺网址专线' -BaseUrl '' -StartupKey 'eyJhKeyWithoutUrl999'
     $noUrlCfId = $savedNoUrlCf.LastSavedTunnelId
     $noUrlRt = Start-PublicTunnelItem -Context $poolCtx -TunnelId $noUrlCfId
-    Assert ((-not $noUrlRt.Running) -and $noUrlRt.Status -eq '连接失败' -and $noUrlRt.HealthPhase -eq 'Fault' -and $noUrlRt.ErrorReason -eq '请先在编辑中填写该隧道对应的公网网址，以便生成连接地址') 'cloudflare_key without BaseUrl fails immediately with exact guidance'
+    Assert ((-not $noUrlRt.Running) -and $noUrlRt.Status -eq '启动失败' -and $noUrlRt.HealthPhase -eq 'Fault' -and $noUrlRt.ErrorReason -eq '请先在编辑中填写该隧道对应的公网网址，以便生成连接地址') 'cloudflare_key without BaseUrl fails immediately with exact guidance'
 
     # Compile fake-cloudflared-multi.exe supporting both quick (--url) and named (run --token) + bad-token exit
     $multiCfExe = Join-Path $SuiteRoot 'fake-cloudflared-multi.exe'
@@ -174,17 +331,25 @@ class FakeMultiCloudflared {
         Assert ($rtQuick1.ProcessId -ne $rtNamed1.ProcessId) 'Simultaneous public tunnels run as distinct independent cloudflared processes'
         Assert ($null -ne (Get-Process -Id $rtQuick1.ProcessId -ErrorAction SilentlyContinue)) 'pub_builtin_quick process stayed alive when second tunnel started'
 
-        # Restarting pub_builtin_quick ONLY restarts pub_builtin_quick, leaving namedId untouched!
+        $savedAlias = Save-PublicTunnelItem -Context $poolCtx -Name '共享CF引用' -BaseUrl 'https://named-tunnel.example.com' -StartupKey 'eyJhValidNamedToken888'
+        $aliasId = $savedAlias.LastSavedTunnelId
+        $aliasRt = Start-PublicTunnelItem -Context $poolCtx -TunnelId $aliasId -ClientPath $multiCfExe
+        Assert ($aliasRt.Running -and $aliasRt.ProcessId -eq $rtNamed1.ProcessId) 'Shared Cloudflare credential reuses the owned process instead of spawning a duplicate'
+        Stop-PublicTunnelItem -Context $poolCtx -TunnelId $aliasId
+        Assert ($null -ne (Get-Process -Id $rtNamed1.ProcessId -ErrorAction SilentlyContinue)) 'Closing a shared Cloudflare reference preserves the process needed by its peer'
+        [void](Remove-PublicTunnelItem -Context $poolCtx -TunnelId $aliasId)
+
+        # Repeated start is idempotent and leaves every other runtime untouched.
         $origQuickPid = $rtQuick1.ProcessId
         $origNamedPid = $rtNamed1.ProcessId
         $rtQuick2 = Start-PublicTunnelItem -Context $poolCtx -TunnelId 'pub_builtin_quick' -ClientPath $multiCfExe
         $rtNamedCheck = Get-PublicTunnelItemRuntimeState -Context $poolCtx -Item ((Get-PublicTunnelsPool -Context $poolCtx).Items | Where-Object Id -eq $namedId)
-        Assert ($rtQuick2.Running -and $rtQuick2.ProcessId -gt 0 -and $rtQuick2.ProcessId -ne $origQuickPid) 'Restarting item X spawns a fresh PID for item X'
+        Assert ($rtQuick2.Running -and $rtQuick2.ProcessId -gt 0 -and $rtQuick2.ProcessId -eq $origQuickPid) 'Repeated start of already-open item X preserves its PID (idempotent start contract)'
         Assert ($rtNamedCheck.Running -and $rtNamedCheck.ProcessId -eq $origNamedPid -and ($null -ne (Get-Process -Id $origNamedPid -ErrorAction SilentlyContinue))) 'Restarting item X NEVER stops running item Y'
 
         # Bad token exits early -> exact Chinese ErrorReason without harming running tunnels
         $rtBad = Start-PublicTunnelItem -Context $poolCtx -TunnelId $badCfId -ClientPath $multiCfExe
-        Assert ((-not $rtBad.Running) -and $rtBad.Status -eq '连接失败' -and $rtBad.HealthPhase -eq 'Fault' -and $rtBad.ErrorReason -eq '隧道启动凭证 Key 无效，或无法连接 Cloudflare 服务器') 'Invalid Cloudflare token reports exact ErrorReason'
+        Assert ((-not $rtBad.Running) -and $rtBad.Status -eq '启动失败' -and $rtBad.HealthPhase -eq 'Fault' -and $rtBad.ErrorReason -eq '隧道启动凭证 Key 无效，或无法连接 Cloudflare 服务器') 'Invalid Cloudflare token reports exact ErrorReason'
         Assert ($null -ne (Get-Process -Id $origNamedPid -ErrorAction SilentlyContinue)) 'Failed start on item Z leaves item Y running'
 
         # Stopping pub_builtin_quick leaves namedId running
@@ -233,7 +398,7 @@ class FakeMultiCloudflared {
 
         # 4. Funnel permission off (funnel --bg returns non-zero)
         $fakeTsNoFunnelCmd = Join-Path $SuiteRoot 'fake-ts-nofunnel.cmd'
-        [IO.File]::WriteAllText($fakeTsNoFunnelCmd, "@echo off`r`nif `"%1`"==`"status`" (`r`n  echo {`"BackendState`":`"Running`",`"Self`":{`"DNSName`":`"my-laptop.tail12345.ts.net.`"}}`r`n  exit /b 0`r`n)`r`nif `"%1`"==`"funnel`" exit /b 1`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+        [IO.File]::WriteAllText($fakeTsNoFunnelCmd, "@echo off`r`nif `"%1`"==`"status`" (`r`n  echo {`"BackendState`":`"Running`",`"Self`":{`"DNSName`":`"my-laptop.tail12345.ts.net.`"}}`r`n  exit /b 0`r`n)`r`nif `"%1 %2`"==`"funnel status`" (echo {} & exit /b 0)`r`nif `"%1`"==`"funnel`" exit /b 1`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
         $rtTsNoFunnel = Start-PublicTunnelItem -Context $poolCtx -TunnelId $tsId -TailscalePath $fakeTsNoFunnelCmd
         Assert ((-not $rtTsNoFunnel.Running) -and $rtTsNoFunnel.ErrorReason -eq 'Tailscale 尚未开启公网 Funnel 权限，请在 Tailscale 网页后台 DNS 页面开启 HTTPS 与 Funnel') 'Tailscale Funnel non-zero exit reports exact permission guidance'
 
@@ -242,7 +407,7 @@ class FakeMultiCloudflared {
         Assert ((-not $rtExtOff.Running) -and $rtExtOff.Mode -eq 'external_url' -and $rtExtOff.ModeLabel -eq '外部公网隧道' -and $rtExtOff.ErrorReason -eq '该公网网址当前无法连通本机工作台，请确认外部隧道工具已开启并指向 127.0.0.1:8766') 'External URL offline reports exact guidance'
         Set-PublicMcpEdgeProbeOverride { return [pscustomobject]@{ Reachable = $true; Phase = 'Online'; PublicRttMs = 38; IngressIp = '104.21.8.8' } }
         $rtExtOn = Start-PublicTunnelItem -Context $poolCtx -TunnelId $extId
-        Assert ($rtExtOn.Running -and $rtExtOn.EffectiveUrl -eq 'https://frp.custom-gateway.example.com/mcp' -and $rtExtOn.Status -eq '运行中' -and $rtExtOn.HealthPhase -eq 'Online' -and $rtExtOn.PublicRttMs -eq 38 -and $rtExtOn.ErrorReason -eq '') 'External URL online transitions to Running=true, Online'
+        Assert ($rtExtOn.Running -and $rtExtOn.EffectiveUrl -eq 'https://frp.custom-gateway.example.com/mcp' -and $rtExtOn.Status -eq '已开启 · 正常' -and $rtExtOn.HealthPhase -eq 'Online' -and $rtExtOn.PublicRttMs -eq 38 -and $rtExtOn.ErrorReason -eq '') 'External URL online transitions to Running=true, Online'
     } finally {
         Set-TailscaleTestOverrides -ClientPathOverride $null -ControlPlaneIpsOverride $null
         Set-PublicMcpEdgeProbeOverride $null
@@ -457,7 +622,7 @@ if ($PublicTunnelOnly) {
         $recordedArgs = ([IO.File]::ReadAllText($probeRecordFile) -split '\|')
         $observedTimeoutMs = [int]$recordedArgs[0]
         $observedSlowMs = [int]$recordedArgs[1]
-        Assert ($observedTimeoutMs -eq 8000 -and $observedSlowMs -eq 2500) "Start-PublicMcpTunnel invokes Test-PublicMcpEdgeHealth with calibrated 8000ms timeout and 2500ms slow threshold (actual=$observedTimeoutMs/$observedSlowMs)"
+        Assert ($observedTimeoutMs -eq 8000 -and $observedSlowMs -eq 5000) "Start-PublicMcpTunnel invokes Test-PublicMcpEdgeHealth with calibrated 8000ms timeout and 5000ms slow threshold (actual=$observedTimeoutMs/$observedSlowMs)"
         Assert ($degState.Running -and $degState.Mode -eq 'tailscale' -and $degState.Url -eq 'https://cell-box.tail9999.ts.net/mcp' -and $degState.HealthPhase -eq 'Degraded' -and $degState.Status -eq '偏慢' -and $degState.PublicRttMs -eq 4200 -and $degState.VerifiedIngressIp -eq '103.84.155.153') 'Cellular 4200ms Tailscale Funnel RTT is recorded as Running=true, HealthPhase=Degraded, Status=偏慢, PublicRttMs=4200'
 
         # Verify Get-PublicMcpTunnelState performs ZERO network calls (<10ms) and preserves HealthPhase + PublicRttMs across cache misses and hits
@@ -505,6 +670,7 @@ if ($PublicTunnelOnly) {
     }
 
     Invoke-UnifiedPublicTunnelPoolAndEnvTests -SuiteRoot (Join-Path $testRoot 'unified-pub') -RepoRoot $managerRoot
+    Invoke-Ps51HardeningRegressionTests -SuiteRoot (Join-Path $testRoot 'ps51-hardening-pub')
 
     # Verify UTF-8 BOM preservation and PowerShell AST clean parse on all 3 PowerShell files
     foreach ($psFile in @(
@@ -1518,12 +1684,16 @@ try {
     Assert ([string]$script:controls.QuickConnectButton.Content -eq '▶ 启动隧道') 'Selecting active profile shows ▶ 启动隧道 when tunnel is offline'
     Select-ProfileCard $secondClaudeProfId
     Assert ([string]$script:controls.QuickConnectButton.Content -eq '▶ 启动此隧道') 'Selecting non-active profile on Claude/Gemini shows ▶ 启动此隧道'
-    try { [Windows.Clipboard]::SetText('sentinel-clipboard-keep') } catch { }
+    $clipBeforeStart = 'sentinel-clipboard-keep'
+    try {
+        [Windows.Clipboard]::SetText('sentinel-clipboard-keep')
+        $clipBeforeStart = [string][Windows.Clipboard]::GetText()
+    } catch { }
     Invoke-PopoverQuickConnect
     $claudeSegBtn = $script:capsuleSegmentButtons['claude']
     $claudeSegTxt = ($claudeSegBtn.Content.Children | Where-Object { $_ -is [Windows.Controls.TextBlock] } | Select-Object -First 1).Text
-    $clipAfterStart = try { [Windows.Clipboard]::GetText() } catch { 'sentinel-clipboard-keep' }
-    Assert ($script:profilesState.ActiveProfileByPlatform['claude'] -eq $secondClaudeProfId -and $claudeSegTxt -eq 'Claude · Claude备用号 ▾' -and [string]$script:controls.QuickConnectButton.Content -eq '↻ 重新连接' -and $clipAfterStart -eq 'sentinel-clipboard-keep') "Clicking ▶ 启动此隧道 on Claude switches active profile, updates top capsule text ($claudeSegTxt), starts tunnel without overwriting clipboard"
+    $clipAfterStart = try { [string][Windows.Clipboard]::GetText() } catch { $clipBeforeStart }
+    Assert ($script:profilesState.ActiveProfileByPlatform['claude'] -eq $secondClaudeProfId -and $claudeSegTxt -eq 'Claude · Claude备用号 ▾' -and [string]$script:controls.QuickConnectButton.Content -eq '↻ 重新连接' -and $clipAfterStart -eq $clipBeforeStart -and $clipAfterStart -notmatch 'claude-alt') "Clicking ▶ 启动此隧道 on Claude switches active profile, updates top capsule text ($claudeSegTxt), starts tunnel without overwriting clipboard"
     Stop-PublicMcpTunnel $script:context
     Refresh-ProfilePopoverState
     $script:controls.DismissKeyPopoverButton.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
@@ -2205,7 +2375,8 @@ try {
 "@))
         $mainDeg = Start-PublicMcpTunnel -Context $script:context -FixedDomain 'https://main-box.tail9999.ts.net' -TailscalePath $mainFakeTsOk -ClientPath $mainFakeCf -ForceReconnect
         $mainArgsParts = ([IO.File]::ReadAllText($mainProbeArgsFile) -split '\|')
-        Assert ([int]$mainArgsParts[0] -eq 8000 -and [int]$mainArgsParts[1] -eq 2500 -and $mainDeg.Running -and $mainDeg.HealthPhase -eq 'Degraded' -and $mainDeg.Status -eq '偏慢' -and $mainDeg.PublicRttMs -eq 4650) 'Main suite: 4650ms cellular RTT with 8000ms default timeout lands in Degraded (偏慢) state'
+        # SlowThresholdMs default was raised 2500 -> 5000 in commit a9b3e57 (cross-border DERP hairpin); assertion follows the shipped default.
+        Assert ([int]$mainArgsParts[0] -eq 8000 -and [int]$mainArgsParts[1] -eq 5000 -and $mainDeg.Running -and $mainDeg.HealthPhase -eq 'Degraded' -and $mainDeg.Status -eq '偏慢' -and $mainDeg.PublicRttMs -eq 4650) 'Main suite: 4650ms cellular RTT with 8000ms default timeout lands in Degraded (偏慢) state'
 
         # Verify UI dirty-check guards: Apply-WindowTheme signature guard & Sync-TopBarTunnelCapsuleState Degraded amber dot + no-op repeat tick
         Apply-WindowTheme -Force
@@ -2254,6 +2425,7 @@ try {
     }
 
     Invoke-UnifiedPublicTunnelPoolAndEnvTests -SuiteRoot (Join-Path $testRoot 'main-unified-pub') -RepoRoot $managerRoot
+    Invoke-Ps51HardeningRegressionTests -SuiteRoot (Join-Path $testRoot 'main-ps51-hardening')
 
     # Verify UTF-8 BOM preservation and PowerShell AST clean parse on all 3 PowerShell files
     foreach ($psFile in @(

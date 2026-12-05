@@ -5,6 +5,13 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $distRoot = Join-Path $repoRoot 'dist'
 
+# Reject a legacy core before replacing any previous release artifacts. This is a
+# real offline MCP handshake and file read, not a version-string check.
+$nativeGate = Join-Path $repoRoot 'tests\test_optional_skill_mcp.py'
+$nativeExe = Join-Path $repoRoot 'bin\relaystudio-core.exe'
+& python $nativeGate --exe $nativeExe --scenario missing-with-dangling-junction
+if ($LASTEXITCODE -ne 0) { throw 'Native core failed the missing-skill-source MCP acceptance test; release not built.' }
+
 if (Test-Path -LiteralPath $distRoot) {
     Remove-Item -LiteralPath $distRoot -Recurse -Force
 }
@@ -24,7 +31,12 @@ try {
         'Launch-ConnectionManager.ps1',
         '连接管理.ps1',
         'ConnectionManager.psm1',
+        'PublicTunnelReliability.ps1',
+        'RelayCompat.ps1',
         'McpReadOnlyShield.py',
+        'RelayAuthorization.py',
+        'RelayAuthorizationHTTP.py',
+        'RelayToolPolicy.py',
         'RelayCdp.py',
         'README.md',
         'LICENSE',
@@ -38,6 +50,8 @@ try {
         $src = Join-Path $repoRoot $f
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $appStage $f) -Force
+        } elseif ($f -in @('PublicTunnelReliability.ps1', 'RelayAuthorization.py', 'RelayAuthorizationHTTP.py', 'RelayToolPolicy.py')) {
+            throw "缺少必需的公网隧道或授权模块: $f"
         }
     }
 

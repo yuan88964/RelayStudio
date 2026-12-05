@@ -64,7 +64,11 @@ try {
     Write-Host '=== RelayStudio HostBridge & WebView2 Launcher Test Suite ==='
 
     # 1. UTF-8 BOM & PowerShell 5.1 AST Parse Verification
-    $w2Files = @($hostBridgePath, $buildLauncherPath, $buildReleasePath, $selfTestPath)
+    $compatPath = Join-Path $repoRoot 'RelayCompat.ps1'
+    $wireTestPath = Join-Path $PSScriptRoot 'Test-RpcWireContract.ps1'
+    $bothRunnerPath = Join-Path $PSScriptRoot 'Run-PsTests-BothEngines.ps1'
+    $w2Files = @($hostBridgePath, $compatPath, $buildLauncherPath, $buildReleasePath, $selfTestPath, $wireTestPath)
+    if (Test-Path -LiteralPath $bothRunnerPath) { $w2Files += $bothRunnerPath }
     foreach ($filePath in $w2Files) {
         Assert-True (Test-Path -LiteralPath $filePath) "W2 file exists: $filePath"
         $bytes = [IO.File]::ReadAllBytes($filePath)
@@ -619,9 +623,12 @@ try {
     [IO.Directory]::CreateDirectory($smokeUiDir) | Out-Null
     [IO.Directory]::CreateDirectory($smokeDataDir) | Out-Null
 
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'RelayStudio.exe') -Destination (Join-Path $smokeStage 'RelayStudio.exe') -Force
+    & $buildLauncherPath -OutputPath (Join-Path $smokeStage 'RelayStudio.exe') | Out-Null
+    Assert-True (Test-Path -LiteralPath (Join-Path $smokeStage 'RelayStudio.exe')) 'build-launcher.ps1 -OutputPath builds isolated smoke RelayStudio.exe'
     Copy-Item -LiteralPath (Join-Path $repoRoot 'HostBridge.ps1') -Destination (Join-Path $smokeStage 'HostBridge.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'ConnectionManager.psm1') -Destination (Join-Path $smokeStage 'ConnectionManager.psm1') -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'PublicTunnelReliability.ps1') -Destination (Join-Path $smokeStage 'PublicTunnelReliability.ps1') -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'RelayCompat.ps1') -Destination (Join-Path $smokeStage 'RelayCompat.ps1') -Force
     Copy-Item -Path (Join-Path $repoRoot 'bin\webview2\*.dll') -Destination $smokeBinWv -Force
 
     $smokeHtml = @'
@@ -672,10 +679,10 @@ try {
     [IO.File]::WriteAllText((Join-Path $smokeUiDir 'index.html'), $smokeHtml, (New-Object System.Text.UTF8Encoding($false)))
 
     $smokeProc = Start-Process -FilePath (Join-Path $smokeStage 'RelayStudio.exe') -ArgumentList @(
-        '--smoke-test', $smokeReceipt,
+        '--smoke-test', ('"' + $smokeReceipt + '"'),
         '--isolated',
         '--skip-boot-services',
-        '--data-root', $smokeDataDir
+        '--data-root', ('"' + $smokeDataDir + '"')
     ) -PassThru -Wait
     Assert-Equal $smokeProc.ExitCode 0 'RelayStudio.exe --smoke-test exited with code 0'
     Assert-True (Test-Path -LiteralPath $smokeReceipt) 'Smoke receipt JSON written'

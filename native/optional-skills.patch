@@ -1,0 +1,432 @@
+diff --git a/internal/app/optional_skills_test.go b/internal/app/optional_skills_test.go
+new file mode 100644
+index 0000000..8a38905
+--- /dev/null
++++ b/internal/app/optional_skills_test.go
+@@ -0,0 +1,45 @@
++package app
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/uvwt/agentdock/internal/config"
++)
++
++func TestMissingSkillsDoNotBlockRuntimeAndOrdinaryFileRead(t *testing.T) {
++	root := t.TempDir()
++	missing := filepath.Join(root, "absent", "skills")
++	t.Setenv("RELAYCORE_EXTERNAL_SKILLS_DIR", missing)
++	cfg := config.Config{AgentDockHome: filepath.Join(root, "engine"), AgentDockDefaultDir: filepath.Join(root, "workspace")}
++	if err := cfg.Normalize(); err != nil {
++		t.Fatal(err)
++	}
++	rt, err := NewRuntime(cfg)
++	if err != nil {
++		t.Fatalf("optional Skill source prevented runtime startup: %v", err)
++	}
++	defer rt.Close()
++	if len(rt.ToolNames()) == 0 || rt.RuntimeStatus()["ok"] != true {
++		t.Fatal("runtime is not ready")
++	}
++	marker := filepath.Join(cfg.AgentDockDefaultDir, "marker.txt")
++	if err := os.WriteFile(marker, []byte("optional-skills-acceptance"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	result, err := rt.Call(context.Background(), "read_file", map[string]any{"path": marker})
++	if err != nil || result["content"] != "optional-skills-acceptance" {
++		t.Fatalf("ordinary file read affected by Skill source: %#v, %v", result, err)
++	}
++	if _, err := rt.RuntimeSkills(); err == nil {
++		t.Fatal("missing source was not reported by Skill access")
++	}
++	if _, err := rt.Call(context.Background(), "read_file", map[string]any{"path": marker}); err != nil {
++		t.Fatalf("failed Skill access poisoned runtime: %v", err)
++	}
++	if _, err := os.Stat(filepath.Dir(missing)); !os.IsNotExist(err) {
++		t.Fatalf("external source was created: %v", err)
++	}
++}
+diff --git a/internal/skill/state/external_test.go b/internal/skill/state/external_test.go
+new file mode 100644
+index 0000000..f78d332
+--- /dev/null
++++ b/internal/skill/state/external_test.go
+@@ -0,0 +1,48 @@
++package state
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestExternalStoreDoesNotCreateSourceOrReuseOtherSourceJournal(t *testing.T) {
++	home := t.TempDir()
++	library := t.TempDir()
++	missing := filepath.Join(library, "missing")
++	if _, err := NewExternal(missing, home); err == nil {
++		t.Fatal("missing external library accepted")
++	}
++	if _, err := os.Stat(missing); !os.IsNotExist(err) {
++		t.Fatalf("missing library created: %v", err)
++	}
++	first := filepath.Join(library, "first")
++	second := filepath.Join(library, "second")
++	for _, root := range []string{first, second} {
++		if err := os.Mkdir(root, 0o755); err != nil {
++			t.Fatal(err)
++		}
++	}
++	a, err := NewExternal(first, home)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, err := NewExternal(second, home)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defaultStore, err := New(filepath.Join(home, "skills"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if a.transactionRoot == b.transactionRoot || a.transactionRoot == defaultStore.transactionRoot {
++		t.Fatal("unrelated skill sources share a recovery journal")
++	}
++	if a.lockRoot == b.lockRoot || a.lockRoot == defaultStore.lockRoot {
++		t.Fatal("unrelated skill sources share lifecycle state")
++	}
++	entries, err := os.ReadDir(library)
++	if err != nil || len(entries) != 2 {
++		t.Fatalf("external parent polluted by bookkeeping: %v, %v", entries, err)
++	}
++}
+diff --git a/internal/skill/state/store.go b/internal/skill/state/store.go
+index eea2b63..970c865 100644
+--- a/internal/skill/state/store.go
++++ b/internal/skill/state/store.go
+@@ -3,6 +3,7 @@ package state
+ import (
+ 	"context"
+ 	"crypto/rand"
++	"crypto/sha256"
+ 	"encoding/hex"
+ 	"errors"
+ 	"fmt"
+@@ -28,6 +29,7 @@ type Store struct {
+ 	lockRoot        string
+ 	tempRoot        string
+ 	transactionRoot string
++	external        bool
+ }
+ 
+ func New(root string) (*Store, error) {
+@@ -53,6 +55,29 @@ func New(root string) (*Store, error) {
+ 
+ func (s *Store) Root() string { return s.root }
+ 
++// NewExternal keeps lifecycle bookkeeping in the runtime home. The selected
++// external library must already exist; it is never created or chmodded here.
++func NewExternal(root, home string) (*Store, error) {
++	abs, err := filepath.Abs(root)
++	if err != nil {
++		return nil, err
++	}
++	// An external source must never replay the default library's pending swap
++	// journal (or another selected source's). Bookkeeping is source-specific.
++	sourceID := sha256.Sum256([]byte(abs))
++	home = filepath.Join(home, "state", "external-skills", hex.EncodeToString(sourceID[:]))
++	store := &Store{
++		root: abs, external: true,
++		lockRoot:        filepath.Join(home, "locks", "skills"),
++		tempRoot:        filepath.Join(home, "tmp", "skills"),
++		transactionRoot: filepath.Join(home, "state", "skills", "transactions"),
++	}
++	if err := store.EnsureLayout(); err != nil {
++		return nil, err
++	}
++	return store, nil
++}
++
+ func (s *Store) EnsureLayout() error {
+ 	for _, item := range []struct {
+ 		name string
+@@ -63,6 +88,16 @@ func (s *Store) EnsureLayout() error {
+ 		{name: "Skill temporary files", path: s.tempRoot},
+ 		{name: "Skill replacement transactions", path: s.transactionRoot},
+ 	} {
++		if s.external && item.path == s.root {
++			info, err := os.Stat(s.root)
++			if err != nil {
++				return fmt.Errorf("open external Skill directory: %w", err)
++			}
++			if !info.IsDir() {
++				return fmt.Errorf("external Skill path is not a directory: %s", s.root)
++			}
++			continue
++		}
+ 		if err := os.MkdirAll(item.path, 0o700); err != nil {
+ 			return fmt.Errorf("create %s directory: %w", item.name, err)
+ 		}
+diff --git a/internal/tool/skill/optional_source_test.go b/internal/tool/skill/optional_source_test.go
+new file mode 100644
+index 0000000..74d25ba
+--- /dev/null
++++ b/internal/tool/skill/optional_source_test.go
+@@ -0,0 +1,113 @@
++package skill
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++)
++
++func TestMissingExternalSourceIsLazyAndRecovers(t *testing.T) {
++	root := t.TempDir()
++	external := filepath.Join(root, "library", "skills")
++	t.Setenv("RELAYCORE_EXTERNAL_SKILLS_DIR", external)
++	s, _ := newSkillTestService(t)
++	if s.state != nil || s.manager != nil {
++		t.Fatal("service construction loaded Skills")
++	}
++	for i := 0; i < 2; i++ {
++		if _, err := s.CapabilityItems(); err == nil || !strings.Contains(err.Error(), "unavailable") {
++			t.Fatalf("missing source did not produce a local failure: %v", err)
++		}
++	}
++	if _, err := os.Stat(filepath.Dir(external)); !os.IsNotExist(err) {
++		t.Fatalf("missing external directory was created: %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(s.cfg.AgentDockHome, "skills")); !os.IsNotExist(err) {
++		t.Fatalf("missing external source silently fell back: %v", err)
++	}
++	if err := os.MkdirAll(external, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	writeToolSkillPackage(t, filepath.Join(external, "demo-skill"), "External")
++	var wg sync.WaitGroup
++	for i := 0; i < 12; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			resolved, release, err := s.Acquire(context.Background(), ManagedSkillRef("demo-skill"))
++			if err != nil {
++				t.Errorf("restored source failed: %v", err)
++				return
++			}
++			defer release()
++			if resolved.Root != filepath.Join(external, "demo-skill") {
++				t.Errorf("wrong source: %s", resolved.Root)
++			}
++		}()
++	}
++	wg.Wait()
++	for _, name := range []string{"locks", "tmp", "state"} {
++		if _, err := os.Stat(filepath.Join(filepath.Dir(external), name)); !os.IsNotExist(err) {
++			t.Errorf("external parent polluted with %s: %v", name, err)
++		}
++	}
++	// A library that disappears after successful initialization is not recreated,
++	// and the selected source is not replaced by the default managed directory.
++	if err := os.Rename(external, external+"-moved"); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := s.CapabilityItems(); err == nil {
++		t.Fatal("a disappeared source was reported as healthy")
++	}
++	if _, _, err := s.Acquire(context.Background(), ManagedSkillRef("demo-skill")); err == nil {
++		t.Fatal("Skill access succeeded after its source disappeared")
++	}
++	if _, err := os.Stat(external); !os.IsNotExist(err) {
++		t.Fatalf("disappeared source was recreated: %v", err)
++	}
++	if err := os.Rename(external+"-moved", external); err != nil {
++		t.Fatal(err)
++	}
++	if _, release, err := s.Acquire(context.Background(), ManagedSkillRef("demo-skill")); err != nil {
++		t.Fatalf("restored initialized source did not recover: %v", err)
++	} else {
++		release()
++	}
++}
++
++func TestBrokenDefaultSkillRootDoesNotFailConstruction(t *testing.T) {
++	t.Setenv("RELAYCORE_EXTERNAL_SKILLS_DIR", "")
++	root := t.TempDir()
++	home := filepath.Join(root, ".agentdock")
++	if err := os.MkdirAll(home, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(home, "skills"), []byte("not a directory"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	s, _ := newSkillTestServiceAtRoot(t, root)
++	if _, err := s.CapabilityItems(); err == nil {
++		t.Fatal("broken source must not masquerade as an empty healthy source")
++	}
++	if _, _, err := s.Acquire(context.Background(), ManagedSkillRef("demo-skill")); err == nil {
++		t.Fatal("managed access unexpectedly succeeded")
++	}
++}
++
++func TestDefaultSourceIsNotCreatedUntilUsed(t *testing.T) {
++	t.Setenv("RELAYCORE_EXTERNAL_SKILLS_DIR", "")
++	s, _ := newSkillTestService(t)
++	root := filepath.Join(s.cfg.AgentDockHome, "skills")
++	if _, err := os.Stat(root); !os.IsNotExist(err) {
++		t.Fatalf("construction touched Skill storage: %v", err)
++	}
++	if _, err := s.CapabilityItems(); err != nil {
++		t.Fatal(err)
++	}
++	if info, err := os.Stat(root); err != nil || !info.IsDir() {
++		t.Fatalf("normal managed storage failed: %v", err)
++	}
++}
+diff --git a/internal/tool/skill/package.go b/internal/tool/skill/package.go
+index ad2bc0a..919e983 100644
+--- a/internal/tool/skill/package.go
++++ b/internal/tool/skill/package.go
+@@ -14,8 +14,14 @@ func (s *Service) Manage(ctx context.Context, request ManageRequest) (Result, er
+ 	action := strings.ToLower(strings.TrimSpace(request.Action))
+ 	switch action {
+ 	case "install":
++		if err := s.ensureManaged(); err != nil {
++			return nil, err
++		}
+ 		return s.install(ctx, request)
+ 	case "remove":
++		if err := s.ensureManaged(); err != nil {
++			return nil, err
++		}
+ 		return s.remove(ctx, request)
+ 	case "env_set", "env_unset", "env_list":
+ 		skillRef := strings.TrimSpace(request.SkillRef)
+diff --git a/internal/tool/skill/runtime_api.go b/internal/tool/skill/runtime_api.go
+index 2a6e7a0..6bd66db 100644
+--- a/internal/tool/skill/runtime_api.go
++++ b/internal/tool/skill/runtime_api.go
+@@ -21,6 +21,9 @@ type CapabilityItem struct {
+ }
+ 
+ func (s *Service) CapabilityItems() ([]CapabilityItem, error) {
++	if err := s.ensureManaged(); err != nil {
++		return nil, err
++	}
+ 	names, err := s.state.ListSkills()
+ 	if err != nil {
+ 		return nil, err
+diff --git a/internal/tool/skill/service.go b/internal/tool/skill/service.go
+index 05abf80..e1b9b86 100644
+--- a/internal/tool/skill/service.go
++++ b/internal/tool/skill/service.go
+@@ -48,6 +48,8 @@ type Service struct {
+ 	ws                *workspace.Workspace
+ 	envs              *envstore.Store
+ 	plugins           *plugins.Manager
++	managedMu         sync.Mutex
++	externalRoot      string
+ 	workspaceMu       sync.RWMutex
+ 	workspaceByID     map[string]string
+ 	workspaceIDByRoot map[string]string
+@@ -55,28 +57,62 @@ type Service struct {
+ }
+ 
+ func New(cfg config.Config, ws *workspace.Workspace, envs *envstore.Store, pluginManagers ...*plugins.Manager) (*Service, error) {
+-	state, err := skillstate.New(config.SkillDir(cfg))
+-	if err != nil {
+-		return nil, err
+-	}
+-	manager, err := skills.New(state)
+-	if err != nil {
+-		return nil, err
+-	}
+-	if _, err := skills.MigrateLegacyLayout(context.Background(), cfg.AgentDockHome, manager); err != nil {
+-		return nil, fmt.Errorf("migrate legacy Skill layout: %w", err)
+-	}
+ 	var pluginManager *plugins.Manager
+ 	if len(pluginManagers) > 0 {
+ 		pluginManager = pluginManagers[0]
+ 	}
+ 	return &Service{
+-		cfg: cfg, manager: manager, state: state, ws: ws, envs: envs, plugins: pluginManager,
++		cfg: cfg, ws: ws, envs: envs, plugins: pluginManager,
++		externalRoot:  strings.TrimSpace(os.Getenv("RELAYCORE_EXTERNAL_SKILLS_DIR")),
+ 		workspaceByID: make(map[string]string), workspaceIDByRoot: make(map[string]string),
+ 		workspaceIssued: make(map[string]map[string]struct{}),
+ 	}, nil
+ }
+ 
++// ensureManaged is the only initialization boundary for managed Skills. Service
++// construction, MCP negotiation and ordinary file access never inspect this root.
++// Failed attempts are not cached: restoring the selected source permits a retry.
++func (s *Service) ensureManaged() error {
++	s.managedMu.Lock()
++	defer s.managedMu.Unlock()
++	root := config.SkillDir(s.cfg)
++	if s.externalRoot != "" {
++		root = s.externalRoot
++	}
++	if s.externalRoot != "" || s.state != nil {
++		info, err := os.Stat(root)
++		if err != nil || !info.IsDir() {
++			return toolErrorCause("SKILL_SOURCE_UNAVAILABLE", "selected Skill directory is unavailable", "runtime", map[string]any{"path": root}, err)
++		}
++	}
++	if s.state != nil {
++		return nil
++	}
++	var state *skillstate.Store
++	var err error
++	if s.externalRoot != "" {
++		state, err = skillstate.NewExternal(root, s.cfg.AgentDockHome)
++	} else {
++		state, err = skillstate.New(root)
++	}
++	if err != nil {
++		return toolErrorCause("SKILL_SOURCE_UNAVAILABLE", "cannot initialize selected Skill directory", "runtime", map[string]any{"path": root}, err)
++	}
++	manager, err := skills.New(state)
++	if err != nil {
++		return toolErrorCause("SKILL_SOURCE_UNAVAILABLE", "cannot initialize Skill manager", "runtime", nil, err)
++	}
++	// External libraries are authoritative. Never import a different legacy source
++	// into them as a side effect of reading their capability index.
++	if s.externalRoot == "" {
++		if _, err := skills.MigrateLegacyLayout(context.Background(), s.cfg.AgentDockHome, manager); err != nil {
++			return toolErrorCause("SKILL_SOURCE_UNAVAILABLE", "cannot migrate legacy Skill layout", "runtime", nil, err)
++		}
++	}
++	s.state, s.manager = state, manager
++	return nil
++}
++
+ func ManagedSkillRef(name string) string {
+ 	return "skill://managed/" + name
+ }
+@@ -212,6 +248,9 @@ func validSkillRefName(name string) bool {
+ }
+ 
+ func (s *Service) acquireManaged(ctx context.Context, ref parsedSkillRef) (ResolvedSkill, func(), error) {
++	if err := s.ensureManaged(); err != nil {
++		return ResolvedSkill{}, nil, err
++	}
+ 	release, err := s.state.AcquireRead(ctx, ref.Name)
+ 	if err != nil {
+ 		return ResolvedSkill{}, nil, toolErrorDetails("SKILL_CONTEXT_INVALID", "acquire managed Skill read lock: "+err.Error(), "runtime", map[string]any{"skill_ref": ManagedSkillRef(ref.Name)})
+@@ -380,6 +419,9 @@ func (s *Service) scopedEnvAction(ctx context.Context, skillRef, action string,
+ 	)
+ 	switch ref.SourceType {
+ 	case managedSourceType:
++		if err := s.ensureManaged(); err != nil {
++			return nil, err
++		}
+ 		release, err = s.state.AcquireRead(ctx, ref.Name)
+ 		if err != nil {
+ 			return nil, toolErrorDetails("SKILL_CONTEXT_INVALID", "acquire managed Skill lifecycle lock: "+err.Error(), "runtime", map[string]any{"skill_ref": skillRef})

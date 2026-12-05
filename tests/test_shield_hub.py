@@ -12,6 +12,10 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 import McpReadOnlyShield as shield
 
+# Fixtures below mutate only each test's temporary authorization store.
+sys.path.insert(0, os.path.dirname(__file__))
+from test_relay_authorization import AuthorizationStore, issue_grant
+
 
 class MockUpstreamHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -1764,6 +1768,7 @@ eval(hookCode);
             "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
         }).encode("utf-8")
         reg_req = urllib.request.Request(
             f"{base}/oauth/register",
@@ -1775,7 +1780,8 @@ eval(hookCode);
             self.assertEqual(reg_resp.status, 201)
             reg_data = json.loads(reg_resp.read().decode("utf-8"))
             client_id = reg_data["client_id"]
-            client_secret = reg_data["client_secret"]
+            self.assertEqual(reg_data["token_endpoint_auth_method"], "none")
+            self.assertNotIn("client_secret", reg_data)
             self.assertEqual(reg_data["redirect_uris"], [redirect_uri])
 
         # 5. GET /oauth/authorize with PKCE S256 and a 1200-character state parameter (BerriAI/litellm#46414 regression guard)
@@ -1797,11 +1803,36 @@ eval(hookCode);
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
             "scope": "mcp offline_access",
+            "resource": f"https://{tunnel_host}/mcp",
         })
         auth_req = urllib.request.Request(f"{base}/oauth/authorize?{auth_qs}", headers=fwd_headers, method="GET")
+        with no_redir_opener.open(auth_req, timeout=3) as pending_response:
+            self.assertEqual(pending_response.status, 200)
+            self.assertIsNone(pending_response.headers.get("Location"))
+            waiting_page = pending_response.read().decode("utf-8")
+            self.assertNotIn("rs_code2_", waiting_page)
+        self.assertEqual(self.shield_srv.authorization_store.grants(), [])
+
+        # Only the synthetic local owner can approve and receive a local completion capability.
+        self.shield_srv.studio_local_token = "fixture-owner-only"
+        owner_headers = {"X-Studio-Token": "fixture-owner-only"}
+        with urllib.request.urlopen(urllib.request.Request(
+            f"{base}/studio/oauth/pending", headers=owner_headers), timeout=3) as pending_response:
+            requests = json.loads(pending_response.read())["requests"]
+        self.assertEqual(len(requests), 1)
+        decision_request = urllib.request.Request(
+            f"{base}/studio/oauth/decision",
+            data=json.dumps({"request_id": requests[0]["request_id"], "decision": "allow",
+                             "permission": "full", "lifetime": "7d"}).encode("utf-8"),
+            headers={**owner_headers, "Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(decision_request, timeout=3) as decision_response:
+            decision = json.loads(decision_response.read())
+        self.assertEqual(decision["status"], "approved")
+        self.assertTrue(decision["continue_url"].startswith(base + "/studio/oauth/complete?"))
         with self.assertRaises(urllib.error.HTTPError) as auth_redir:
-            no_redir_opener.open(auth_req, timeout=3)
-        self.assertEqual(auth_redir.exception.code, 302)
+            no_redir_opener.open(decision["continue_url"], timeout=3)
+        self.assertEqual(auth_redir.exception.code, 303)
         loc = auth_redir.exception.headers.get("Location", "")
         auth_redir.exception.close()
         self.assertTrue(loc.startswith(redirect_uri + "?"))
@@ -1816,7 +1847,7 @@ eval(hookCode);
             "code": auth_code,
             "redirect_uri": redirect_uri,
             "client_id": client_id,
-            "client_secret": client_secret,
+            "resource": f"https://{tunnel_host}/mcp",
             "code_verifier": "wrong_verifier_value_0000000000000000000000000",
         }).encode("utf-8")
         bad_token_req = urllib.request.Request(
@@ -1835,7 +1866,7 @@ eval(hookCode);
             "code": auth_code,
             "redirect_uri": redirect_uri,
             "client_id": client_id,
-            "client_secret": client_secret,
+            "resource": f"https://{tunnel_host}/mcp",
             "code_verifier": code_verifier,
         }).encode("utf-8")
         good_token_req = urllib.request.Request(
@@ -1858,6 +1889,7 @@ eval(hookCode);
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
             "client_id": client_id,
+            "resource": f"https://{tunnel_host}/mcp",
         }).encode("utf-8")
         ref_req = urllib.request.Request(
             f"{base}/oauth/token",
@@ -2167,15 +2199,11 @@ eval(hookCode);
             sock_fileno = conn.sock.fileno()
 
             # 2. Chunked POST /mcp (initialize -> tools/list) on the EXACT SAME socket without Content-Length
-            valid_chunked_tok = shield._sign_oauth_envelope(
-                "rs_at",
-                {
-                    "client_id": b_reg["client_id"],
-                    "scope": "mcp",
-                    "expires_at": int(time.time()) + 3600,
-                    "nonce": "chunked_keepalive",
-                },
+            _, chunked_tokens, _, _ = issue_grant(
+                self.shield_srv.authorization_store, permission="full",
+                resource=f"http://127.0.0.1:{self.shield_port}/mcp",
             )
+            valid_chunked_tok = chunked_tokens["access_token"]
             init_payload = json.dumps({
                 "jsonrpc": "2.0",
                 "id": 101,
@@ -2635,7 +2663,7 @@ eval(hookCode);
             shield._HOST_SIDE_EFFECTS_ENABLED = prev_flag
 
     def test_21_post_mcp_expired_oauth_token_401_challenge_and_client_persistence(self):
-        """Verify POST /mcp challenges expired/invalid rs_at tokens with 401 + WWW-Authenticate while allowing valid rs_at & loopback, plus _OAUTH_CLIENTS disk persistence."""
+        """Keep 401/body-drain behavior while binding real approved credentials and durable registration."""
         import base64
         import hashlib
         import http.client
@@ -2664,14 +2692,12 @@ eval(hookCode);
         unauth_err.exception.close()
 
         # 3. Expired Bearer rs_at... on POST /mcp -> 401 + WWW-Authenticate + oauth-shim.log event, without breaking HTTP/1.1 keep-alive!
-        expired_tok = shield._sign_oauth_envelope(
-            "rs_at",
-            {"client_id": "rs_client_exp", "scope": "mcp", "expires_at": int(time.time()) - 120, "nonce": "exp1"},
-        )
-        valid_tok = shield._sign_oauth_envelope(
-            "rs_at",
-            {"client_id": "rs_client_exp", "scope": "mcp", "expires_at": int(time.time()) + 3600, "nonce": "val1"},
-        )
+        resource = f"https://{tunnel_host}/mcp"
+        store = self.shield_srv.authorization_store
+        historical_store = AuthorizationStore(self.data_root, store.workspace_root, clock=lambda: time.time() - 3600)
+        _, expired, _, _ = issue_grant(historical_store, permission="full", resource=resource)
+        _, approved, _, _ = issue_grant(store, permission="full", resource=resource)
+        expired_tok, valid_tok = expired["access_token"], approved["access_token"]
         upstream_before = len(self.upstream.calls)
 
         conn = http.client.HTTPConnection("127.0.0.1", self.shield_port, timeout=5)
@@ -2730,32 +2756,34 @@ eval(hookCode);
         oauth_log_path = os.path.join(self.logs_dir, "oauth-shim.log")
         self.assertTrue(os.path.isfile(oauth_log_path))
         oauth_log_txt = pathlib.Path(oauth_log_path).read_text(encoding="utf-8")
-        self.assertIn("post_mcp_token_expired", oauth_log_txt)
+        self.assertIn("mcp_access_rejected", oauth_log_txt)
+        self.assertNotIn(expired_tok, oauth_log_txt)
+        self.assertNotIn(valid_tok, oauth_log_txt)
 
-        # 4. Dynamic client registration persists to oauth-clients.json and lazy-reloads across _OAUTH_CLIENTS reset
+        # 4. Registration and approved grants survive constructing a new temporary store.
         reg_redirect = "https://claude.ai/api/mcp/auth_callback"
         reg_req = urllib.request.Request(
             f"{base}/oauth/register",
-            data=json.dumps({"client_name": "Claude Persistent Connector", "redirect_uris": [reg_redirect]}).encode("utf-8"),
-            headers=fwd_headers,
-            method="POST",
+            data=json.dumps({"client_name": "Claude Persistent Connector", "redirect_uris": [reg_redirect],
+                             "token_endpoint_auth_method": "none"}).encode("utf-8"),
+            headers=fwd_headers, method="POST",
         )
         with urllib.request.urlopen(reg_req, timeout=3) as reg_resp:
             self.assertEqual(reg_resp.status, 201)
-            reg_doc = json.loads(reg_resp.read().decode("utf-8"))
-            persisted_cid = reg_doc["client_id"]
+            persisted_cid = json.loads(reg_resp.read())["client_id"]
 
-        clients_disk_path = os.path.join(self.data_root, "oauth-clients.json")
-        self.assertTrue(os.path.isfile(clients_disk_path))
-        disk_clients = json.loads(pathlib.Path(clients_disk_path).read_text(encoding="utf-8"))
+        store_path = self.shield_srv.authorization_store.path
+        self.assertTrue(os.path.isfile(store_path))
+        disk_clients = json.loads(pathlib.Path(store_path).read_text(encoding="utf-8"))["clients"]
         self.assertIn(persisted_cid, disk_clients)
         self.assertEqual(disk_clients[persisted_cid]["redirect_uris"], [reg_redirect])
+        reloaded = AuthorizationStore(self.data_root, store.workspace_root)
+        self.shield_srv.authorization_store = reloaded
+        self.assertEqual(reloaded.validate(valid_tok, resource)["permission"], "full")
+        grants_before = len(reloaded.grants())
 
-        # Simulate :8766 process restart by clearing in-memory _OAUTH_CLIENTS
-        with shield._OAUTH_LOCK:
-            shield._OAUTH_CLIENTS.clear()
-
-        # Authorize WITHOUT passing redirect_uri on query string -> must lazy-load oauth-clients.json and redirect 302 to reg_redirect!
+        # Registration alone cannot authorize: exact callback/resource are mandatory,
+        # and even a valid request must remain pending until the owner approves.
         verifier = "persist_pkce_verifier_0123456789_abcdefghijklmnopqrstuvwxyz"
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
@@ -2764,18 +2792,21 @@ eval(hookCode);
                 return None
 
         opener = urllib.request.build_opener(_NoRedir())
-        qs = urllib.parse.urlencode({
-            "response_type": "code",
-            "client_id": persisted_cid,
-            "state": "st_persist",
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-        })
-        with self.assertRaises(urllib.error.HTTPError) as redir_exc:
-            opener.open(urllib.request.Request(f"{base}/oauth/authorize?{qs}", headers=fwd_headers, method="GET"), timeout=3)
-        self.assertEqual(redir_exc.exception.code, 302)
-        self.assertTrue((redir_exc.exception.headers.get("Location") or "").startswith(reg_redirect + "?"))
-        redir_exc.exception.close()
+        params = {"response_type": "code", "client_id": persisted_cid, "state": "st_persist",
+                  "code_challenge": challenge, "code_challenge_method": "S256", "resource": resource}
+        with self.assertRaises(urllib.error.HTTPError) as missing_callback:
+            opener.open(urllib.request.Request(f"{base}/oauth/authorize?{urllib.parse.urlencode(params)}",
+                                                headers=fwd_headers), timeout=3)
+        self.assertEqual(missing_callback.exception.code, 400)
+        missing_callback.exception.close()
+        params["redirect_uri"] = reg_redirect
+        with opener.open(urllib.request.Request(f"{base}/oauth/authorize?{urllib.parse.urlencode(params)}",
+                                                headers=fwd_headers), timeout=3) as pending_response:
+            self.assertEqual(pending_response.status, 200)
+            self.assertIsNone(pending_response.headers.get("Location"))
+            self.assertNotIn("rs_code2_", pending_response.read().decode("utf-8"))
+        self.assertEqual(len(reloaded.grants()), grants_before)
+        self.assertTrue(any(row["client_id"] == persisted_cid for row in reloaded.pending()))
 
     def test_22_local_control_plane_security_guard_blocks_public_tunnel_while_preserving_mcp_oauth(self):
         """Verify /studio/*, /__studio__/*, and /web-bridge/* reject public-tunnel headers, non-loopback Host, and non-loopback peers with 403 while /mcp and OAuth remain public."""
@@ -2901,10 +2932,10 @@ eval(hookCode);
         )
         unauth_mcp_err.exception.close()
 
-        pub_valid_tok = shield._sign_oauth_envelope(
-            "rs_at",
-            {"client_id": "rs_client_pub", "scope": "mcp", "expires_at": int(time.time()) + 3600, "nonce": "pub1"},
+        _, approved, _, _ = issue_grant(
+            self.shield_srv.authorization_store, permission="full", resource=f"https://{tunnel_host}/mcp",
         )
+        pub_valid_tok = approved["access_token"]
         mcp_req = urllib.request.Request(
             f"{base}/mcp",
             data=json.dumps({"jsonrpc": "2.0", "id": "pub-ok-1", "method": "tools/list", "params": {}}).encode("utf-8"),
@@ -3441,6 +3472,95 @@ eval(hookCode);
         finally:
             if os.path.exists(tok_file):
                 os.remove(tok_file)
+
+    def test_24_passive_external_ingress_protocol_filter_edgeprobe_exclusion_and_60s_throttle(self):
+        """Verify passive receipt recording covers formal /mcp 401 & /oauth/revoke, excludes EdgeProbe/404 scans, and throttles to 60s."""
+        import urllib.error
+        from unittest.mock import patch
+
+        base = f"http://127.0.0.1:{self.shield_port}"
+        tunnel_host = "passive-unit.tail999.ts.net"
+        pub_headers = {
+            "Host": tunnel_host,
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": tunnel_host,
+            "X-Forwarded-For": "203.0.113.88",
+            "Tailscale-Funnel-Request": "?1",
+        }
+        ek = shield._compute_public_tunnel_endpoint_key(f"https://{tunnel_host}")
+        passive_path = os.path.join(self.data_root, f"public-tunnel-passive-{ek}.json")
+        self.assertFalse(os.path.exists(passive_path))
+
+        # 1. EdgeProbe UA on /.well-known and /mcp MUST NEVER create passive receipt
+        for ep, method in (("/.well-known/oauth-protected-resource", "GET"), ("/mcp", "HEAD")):
+            req = urllib.request.Request(f"{base}{ep}", headers={**pub_headers, "User-Agent": "RelayStudio-EdgeProbe/2.0"}, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=3):
+                    pass
+            except urllib.error.HTTPError as err:
+                err.close()
+        self.assertFalse(os.path.exists(passive_path), "Self-probe UA must not trigger passive receipt")
+
+        # 2. Random 404 scanner paths MUST NEVER create passive receipt
+        for noise_method, noise_path in (("GET", "/robots.txt"), ("GET", "/apple-app-site-association"), ("POST", "/internal/admin"), ("GET", "/")):
+            req = urllib.request.Request(f"{base}{noise_path}", headers={**pub_headers, "User-Agent": "Mozilla/5.0"}, method=noise_method)
+            try:
+                with urllib.request.urlopen(req, timeout=3):
+                    pass
+            except urllib.error.HTTPError as err:
+                err.close()
+        self.assertFalse(os.path.exists(passive_path), f"Noise scanner paths must not trigger passive receipt")
+
+        # 3. Formal unauthenticated /mcp challenge (401 WWW-Authenticate) creates passive receipt
+        fake_clock = [1794651000.5]
+        with patch.object(shield.time, "time", side_effect=lambda: fake_clock[0]):
+            req_401 = urllib.request.Request(f"{base}/mcp", headers={**pub_headers, "User-Agent": "Google-Gemini/1.0"}, method="HEAD")
+            with self.assertRaises(urllib.error.HTTPError) as herr:
+                urllib.request.urlopen(req_401, timeout=3)
+            self.assertEqual(herr.exception.code, 401)
+            herr.exception.close()
+
+            self.assertTrue(os.path.exists(passive_path))
+            with open(passive_path, "r", encoding="utf-8") as fh:
+                doc1 = json.load(fh)
+            self.assertEqual(doc1["endpoint_key"], ek)
+            self.assertEqual(doc1["last_endpoint"], "/mcp")
+            self.assertEqual(doc1["seen_count"], 1)
+
+            # 4. Within 60s, formal /oauth/revoke is throttled (still returns 400 invalid_request or 200, no extra write)
+            fake_clock[0] += 30.0
+            revoke_req = urllib.request.Request(
+                f"{base}/oauth/revoke",
+                data=b"token=nonexistent",
+                headers={**pub_headers, "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Google-Gemini/1.0"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(revoke_req, timeout=3):
+                    pass
+            except urllib.error.HTTPError as rerr:
+                rerr.close()
+            with open(passive_path, "r", encoding="utf-8") as fh:
+                doc2 = json.load(fh)
+            self.assertEqual(doc2["seen_count"], 1)
+
+            # 5. After 60s, formal /oauth/revoke writes updated passive receipt
+            fake_clock[0] += 35.0
+            revoke_req2 = urllib.request.Request(
+                f"{base}/oauth/revoke",
+                data=b"token=nonexistent",
+                headers={**pub_headers, "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Google-Gemini/1.0"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(revoke_req2, timeout=3):
+                    pass
+            except urllib.error.HTTPError as rerr2:
+                rerr2.close()
+            with open(passive_path, "r", encoding="utf-8") as fh:
+                doc3 = json.load(fh)
+            self.assertEqual(doc3["last_endpoint"], "/oauth/revoke")
+            self.assertEqual(doc3["seen_count"], 2)
 
 
 if __name__ == "__main__":

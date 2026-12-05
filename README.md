@@ -43,7 +43,7 @@ RelayStudio 将**会话窗口视为随时可替换的临时执行器，将本地
 | **解耦式停顿守护与五维自愈**<br>（Spec v4.7） | 超时后需人工输入“继续”、后台标签页遭 Chrome 5 分钟休眠断流，或因盲目定时重发打断慢测试与深度思考 | **独立停顿时长 × 重试上限 + 五维生命体征自愈**：支持按任务配置停顿阈值与重试上限；内置 DOM 报错雷达与后台保活信号、全工具在途冻结计时，并在任务卡片直观展示「网关 · 宿主 · 页面 · 模型 · 步进」五维状态，遇流式断流或连接异常自动先原窗唤醒再升级接力 |
 | **跨窗口交接与档位继承** | 上下文膨胀后需手动整理进度重开会话，易丢失当前模型与思考力度 | **两阶段账本交接与旧窗归档**：自动提取本地 `tsk_*.json` 进度与规格指针拉起新会话；默认 `inherit` 模式在原窗唤醒时不触碰模型设置，升级新窗交接时自动快照并还原原窗口的模型与思考强度，随后对旧窗口执行停止生成与归档 |
 | **多栏工作区与三态主题** | 命令行滚动原始 JSON 日志，多任务并行时难以直观追踪进度与提交 | **Edge WebView2 硬件加速 4 分栏工作台 + SSE 实时推送**：复用 Windows 10/11 内置 Edge WebView2 合成渲染管线与 `:8766` SSE 增量推送（托盘隐藏自动挂起零 GPU 占用，亦保留 `--legacy` 传统界面回退）；内置 `跟随系统 / 浅色 / 深色` 三态主题记忆（支持顶栏 `☀/🌙` 一键切换、`Ctrl+Shift+D` 快捷键，右键恢复跟随系统） |
-| **规则与深模块技能路由** | 每次开新窗需重复粘贴开发规范，网页端无法直接复用本地 `SKILL.md` | **开局自动注入 `AGENTS.md` + 内置 16 项工程与图解技能**：启动时自动挂载 `builtin-skills/` 至 `engine-data/`（支持 NTFS 软链接/硬链接直连本地 Obsidian 知识库，本机零重复挂载），按需加载技能正文，平时不额外占用上下文 |
+| **全局规则与可选技能库** | 网页端需要复用本地规则和技能，但不应把技能库当作连接条件 | 全局规则和技能分开处理。完整发行包预置技能，也可指定外部目录。只有读取或管理技能时才打开技能库；目录缺失不影响 MCP 连接、工具列表和普通文件读取。 |
 
 ---
 
@@ -93,7 +93,7 @@ RelayStudio 将**会话窗口视为随时可替换的临时执行器，将本地
 - **下载解压（提供「完整内置版」与「纯净路由版」双版本，无需本地编译）**：
   前往 [**GitHub Releases (v1.4.0 Latest)**](https://github.com/yuan88964/RelayStudio/releases/latest) 按需选择其一下载解压即可双击 `RelayStudio.exe` 运行（附带 [`SHA256SUMS.txt`](https://github.com/yuan88964/RelayStudio/releases/download/v1.4.0/SHA256SUMS.txt) 校验单）：
   1. **完整内置版（推荐开箱即用）**：[**`RelayStudio-v1.4.0-win-x64-portable.zip`**](https://github.com/yuan88964/RelayStudio/releases/download/v1.4.0/RelayStudio-v1.4.0-win-x64-portable.zip) — 已内含编译好的 `RelayStudio.exe`、`bin/relaystudio-core.exe`、`bin/cloudflared.exe`、`bin/tunnel-client.exe`、WebView2 组件、浏览器扩展，以及预挂载至 `engine-data/` 的默认全局规则 [`AGENTS.md`](builtin-skills/AGENTS.md) 与 16 项工程及图解技能包（[`builtin-skills/`](builtin-skills)）。
-  2. **纯净路由版 + 外部 Obsidian 知识库软路由（推荐多 Agent 共用与深度定制）**：[**`RelayStudio-v1.4.0-win-x64-pure-portable.zip`**](https://github.com/yuan88964/RelayStudio/releases/download/v1.4.0/RelayStudio-v1.4.0-win-x64-pure-portable.zip) — **不内置任何预设全局规则与技能**（纯粹作为 `:8766` 免弹窗网关与多平台停顿守护底座）。你可以搭配配套开源的 Obsidian 规则与深模块技能仓库 **[`yuan88964/AgentVault`](https://github.com/yuan88964/AgentVault)**，运行其中的 `Setup-ObsidianRelay.ps1` 一键将该仓库（或合并进你现有的本地 Obsidian 库）通过 NTFS 软/硬链接挂载至 RelayStudio 的 `data/settings.json`，实现“在 Obsidian 改一处规则或技能，RelayStudio 与本机 Codex / Claude 同步生效”。
+  2. **纯净路由版**：[RelayStudio-v1.4.0-win-x64-pure-portable.zip](https://github.com/yuan88964/RelayStudio/releases/download/v1.4.0/RelayStudio-v1.4.0-win-x64-pure-portable.zip)。不内置预设规则或技能。使用本仓新版核心时，可按[本地扩展配置](docs/architecture.md)指定外部技能目录，不必为 MCP 手动创建目录链接。
 
 ### 2. 配置隧道连接与外观主题
 
@@ -137,7 +137,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-launcher.ps1
 # 4. 准备运行时二进制组件至 .\bin\ 目录（直接从最新 GitHub Release 便携包提取，或按需下载编译）：
 #    - bin\cloudflared.exe      : 官方开源 cloudflare/cloudflared (cloudflared-windows-amd64.exe 重命名为 cloudflared.exe，用于公网隧道)
 #    - bin\tunnel-client.exe    : OpenAI MCP 专属隧道客户端（用于 ChatGPT 专属隧道）
-#    - bin\relaystudio-core.exe : 本地文件/终端/Git 工具执行内核（监听 127.0.0.1:8765/mcp）
+#    - bin\relaystudio-core.exe : 使用与本源码配套的核心；构建命令见下方。不要用旧版发行包的核心代替。
+
+# 以包含 v0.9.2 的上游 agentdock Git 仓库和 Go 1.26.5 从源码构建。
+# 以下路径仅为示例；构建目录必须是新的，候选通过断链测试后再投入使用。
+python .\scripts\build-native-core.py --source-repo ..\agentdock --work-dir .\.scratch\native-build --go (Get-Command go).Source --output .\.scratch\relaystudio-core.exe
+python .\tests\test_optional_skill_mcp.py --exe .\.scratch\relaystudio-core.exe
+# 测试通过后，将候选核心放入 bin\relaystudio-core.exe。
 
 # （可选）一键生成与官方一致的便携发行包与 SHA256SUMS.txt
 powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version "1.4.0"

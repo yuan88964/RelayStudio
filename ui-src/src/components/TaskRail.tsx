@@ -1,6 +1,6 @@
 import { useRef, useState } from 'preact/hooks';
 import type { HostInfraBundle, StudioSessionCard } from '../types/contracts';
-import { extractInfraBundle, hostRpc } from '../services/hostBridge';
+import { extractInfraBundle, friendlyHostError, hostRpc } from '../services/hostBridge';
 import {
   formatProviderBadge,
   formatRailTaskConfigBracket,
@@ -191,7 +191,7 @@ export function TaskRail({
       if (next) onInfraUpdated(next);
       onToast('已启动本地隧道连接', 'success');
     } catch (err) {
-      onToast(`连接启动失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      onToast(friendlyHostError(err, '连接启动失败'), 'error');
     } finally {
       setConnecting(false);
     }

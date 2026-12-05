@@ -206,11 +206,82 @@ export function normalizeModelCatalogList(
     }
   }
 
-  return items;
+  const labelCounts = new Map<string, number>();
+  for (const item of items) {
+    const key = (item.label || item.id).trim().toLowerCase();
+    labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
+  }
+
+  return items.map((item) => {
+    const baseLabel = (item.label || item.id).trim();
+    const key = baseLabel.toLowerCase();
+    if ((labelCounts.get(key) || 0) > 1 && baseLabel.toLowerCase() !== item.id.toLowerCase()) {
+      return {
+        ...item,
+        label: `${baseLabel} (${item.id})`,
+      };
+    }
+    return item;
+  });
 }
 
 export function formatFriendlyModelName(modelId: string | undefined): string {
   const raw = (modelId || '').trim();
   if (!raw || raw === 'inherit' || raw === 'auto') return '默认 (跟随网页)';
   return raw;
+}
+
+export function formatOAuthPermissionLabel(permission: string | undefined): string {
+  switch ((permission || '').trim().toLowerCase()) {
+    case 'read':
+      return '只读查看';
+    case 'daily':
+      return '常规辅助';
+    case 'full':
+      return '完整操作';
+    default:
+      return permission || '常规辅助';
+  }
+}
+
+export function formatOAuthLifetimeLabel(lifetime: string | undefined): string {
+  switch ((lifetime || '').trim().toLowerCase()) {
+    case 'connection':
+      return '仅本次连接';
+    case '1h':
+      return '1 小时';
+    case '24h':
+      return '24 小时';
+    case '7d':
+      return '7 天';
+    case 'long_term':
+      return '长期有效';
+    default:
+      return lifetime || '24 小时';
+  }
+}
+
+export function formatOAuthPlatformLabel(platform: string | undefined): string {
+  switch ((platform || '').trim().toLowerCase()) {
+    case 'chatgpt':
+      return 'ChatGPT';
+    case 'gemini':
+      return 'Gemini';
+    case 'claude':
+      return 'Claude';
+    default:
+      return platform ? platform : '未知平台';
+  }
+}
+
+export function formatOAuthExpiryText(expiresAtEpochSec: number | undefined): string {
+  const exp = Number(expiresAtEpochSec || 0);
+  if (!Number.isFinite(exp) || exp <= 0) return '跟随当前连接';
+  const dt = new Date(exp * 1000);
+  const yyyy = dt.getFullYear();
+  const mm = String(dt.getMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mi = String(dt.getMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
 }

@@ -151,6 +151,7 @@ function ensureWebViewListener(): void {
       payload.type === 'theme_changed' ||
       payload.type === 'infra_updated' ||
       payload.type === 'toast' ||
+      payload.type === 'oauth_pending_wake' ||
       payload.type === 'discard_unsaved_edits'
     ) {
       emitPush(payload as HostPushMessage);
@@ -435,6 +436,17 @@ function buildDevInfraBundle(): HostInfraBundle {
   };
 }
 
+/** Case-insensitive param lookup for the browser mock (mirrors host Get-RpcParam). */
+function devParam(params: Record<string, unknown>, ...names: string[]): unknown {
+  for (const name of names) {
+    const lower = name.toLowerCase();
+    for (const key of Object.keys(params)) {
+      if (key.toLowerCase() === lower) return params[key];
+    }
+  }
+  return undefined;
+}
+
 async function handleDevFallbackRpc<T = any>(
   method: HostRpcMethod,
   params: Record<string, unknown> = {}
@@ -556,6 +568,21 @@ async function handleDevFallbackRpc<T = any>(
       return nextInfra as unknown as T;
     }
 
+    case 'public_tunnel_item_check':
+    case 'public_tunnel_item_set_auto_recover': {
+      const tunnelId = String(params.tunnelId ?? '').trim();
+      const list = getEffectivePublicTunnels(infra).map((t) => {
+        if (t.Id !== tunnelId) return t;
+        return method === 'public_tunnel_item_set_auto_recover'
+          ? { ...t, AutoRecover: Boolean(params.enabled) }
+          : { ...t, LastCheckedUtc: new Date().toISOString(), CheckSource: 'simulation' };
+      });
+      writeDevJson(DEV_STORAGE_PUB_TUNNELS_KEY, list);
+      const nextInfra = buildDevInfraBundle();
+      emitPush({ type: 'infra_updated', infra: nextInfra });
+      return nextInfra as unknown as T;
+    }
+
     case 'public_tunnel_item_connect': {
       const tunnelId = String(params.tunnelId ?? 'pub_builtin_quick').trim();
       const list = getEffectivePublicTunnels(infra).map((t) => {
@@ -566,8 +593,16 @@ async function handleDevFallbackRpc<T = any>(
         return {
           ...t,
           Running: true,
+          DesiredRunning: true,
+          MappingState: 'open',
+          AccessState: 'verified',
+          Operation: 'idle',
+          CanStop: true,
+          LastCheckedUtc: new Date().toISOString(),
+          LastSuccessUtc: new Date().toISOString(),
+          CheckSource: 'simulation',
           EffectiveUrl: effectiveUrl,
-          Status: '运行中',
+          Status: '已开启 · 正常',
           HealthPhase: 'Online',
           PublicRttMs: 42,
           ErrorReason: '',
@@ -587,8 +622,14 @@ async function handleDevFallbackRpc<T = any>(
           ? {
               ...t,
               Running: false,
+              DesiredRunning: false,
+              MappingState: 'closed',
+              AccessState: 'pending',
+              Operation: 'idle',
+              CanStop: false,
+              ErrorReason: '',
               EffectiveUrl: '',
-              Status: '未启动',
+              Status: '未开启',
               HealthPhase: 'Offline',
               PublicRttMs: 0,
               ProcessId: 0,
@@ -732,12 +773,12 @@ async function handleDevFallbackRpc<T = any>(
     }
 
     case 'profile_save': {
-      const plat = String(params.Platform ?? params.platform ?? 'chatgpt').toLowerCase();
-      const profId = String(params.ProfileId ?? params.profileId ?? '') || `prof_${Date.now()}`;
-      const name = String(params.Name ?? params.name ?? '默认配置').trim() || '默认配置';
-      const tunnelId = String(params.TunnelId ?? params.tunnelId ?? '').trim();
-      const apiKey = String(params.ApiKey ?? params.apiKey ?? '').trim();
-      const baseUrl = String(params.ApiBaseUrl ?? params.BaseUrl ?? params.baseUrl ?? '').trim();
+      const plat = String(devParam(params, 'platform') ?? 'chatgpt').toLowerCase();
+      const profId = String(devParam(params, 'profileId', 'id') ?? '') || `prof_${Date.now()}`;
+      const name = String(devParam(params, 'name') ?? '默认配置').trim() || '默认配置';
+      const tunnelId = String(devParam(params, 'tunnelId') ?? '').trim();
+      const apiKey = String(devParam(params, 'apiKey') ?? '').trim();
+      const baseUrl = String(devParam(params, 'baseUrl', 'apiBaseUrl') ?? '').trim();
       const existingIdx = infra.profiles.Profiles.findIndex((p) => p.Id === profId);
       const entry: SafeConnectionProfile = {
         Id: profId,
@@ -803,20 +844,20 @@ async function handleDevFallbackRpc<T = any>(
     }
 
     case 'save_engine_config': {
+      const acpDefault = devParam(params, 'acpDefaultProfile');
+      const acpMax = devParam(params, 'acpMaxConcurrentPrompts');
+      const browserEnabled = devParam(params, 'browserEnabled');
+      const startupMode = devParam(params, 'startupMode');
+      const autoArchive = devParam(params, 'autoArchiveCompletedMode');
+      const defaultBrowser = devParam(params, 'defaultBrowserProfile');
       const merged = {
         ...infra.engineConfig,
-        ...(params.AcpDefaultProfile !== undefined ? { AcpDefaultProfile: String(params.AcpDefaultProfile) } : {}),
-        ...(params.AcpMaxConcurrentPrompts !== undefined
-          ? { AcpMaxConcurrentPrompts: Number(params.AcpMaxConcurrentPrompts) }
-          : {}),
-        ...(params.BrowserEnabled !== undefined ? { BrowserEnabled: Boolean(params.BrowserEnabled) } : {}),
-        ...(params.StartupMode !== undefined ? { StartupMode: String(params.StartupMode) } : {}),
-        ...(params.AutoArchiveCompletedMode !== undefined
-          ? { AutoArchiveCompletedMode: String(params.AutoArchiveCompletedMode) }
-          : {}),
-        ...(params.DefaultBrowserProfile !== undefined
-          ? { DefaultBrowserProfile: String(params.DefaultBrowserProfile) }
-          : {}),
+        ...(acpDefault !== undefined ? { AcpDefaultProfile: String(acpDefault) } : {}),
+        ...(acpMax !== undefined ? { AcpMaxConcurrentPrompts: Number(acpMax) } : {}),
+        ...(browserEnabled !== undefined ? { BrowserEnabled: Boolean(browserEnabled) } : {}),
+        ...(startupMode !== undefined ? { StartupMode: String(startupMode) } : {}),
+        ...(autoArchive !== undefined ? { AutoArchiveCompletedMode: String(autoArchive) } : {}),
+        ...(defaultBrowser !== undefined ? { DefaultBrowserProfile: String(defaultBrowser) } : {}),
       };
       writeDevJson(DEV_STORAGE_ENGINE_KEY, merged);
       const nextInfra = buildDevInfraBundle();
@@ -847,13 +888,86 @@ async function handleDevFallbackRpc<T = any>(
   }
 }
 
+// ======================== RPC PARAM TRANSPORT GUARD ========================
+
+const dupWarnedMethods = new Set<string>();
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  if (val === null || typeof val !== 'object') return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function collapseCaseDuplicates(val: unknown, dropped: string[], path: string): unknown {
+  if (Array.isArray(val)) {
+    return val.map((item, idx) => collapseCaseDuplicates(item, dropped, `${path}[${idx}]`));
+  }
+  if (!isPlainObject(val)) return val;
+  const out: Record<string, unknown> = {};
+  const seen = new Map<string, string>();
+  for (const key of Object.keys(val)) {
+    const lower = key.toLowerCase();
+    const first = seen.get(lower);
+    if (first !== undefined) {
+      dropped.push(`${path}${key} (kept ${first})`);
+      continue;
+    }
+    seen.set(lower, key);
+    out[key] = collapseCaseDuplicates(val[key], dropped, `${path}${key}.`);
+  }
+  return out;
+}
+
+/**
+ * The PowerShell host parses params with ConvertFrom-Json, which rejects objects whose keys
+ * differ only by case (e.g. `profileId` + `ProfileId`). Collapse such keys to the first
+ * occurrence before the request leaves the frontend.
+ */
+export function sanitizeRpcParams(
+  method: string,
+  params: Record<string, unknown> | undefined
+): Record<string, unknown> {
+  if (!params) return {};
+  const dropped: string[] = [];
+  const clean = collapseCaseDuplicates(params, dropped, '') as Record<string, unknown>;
+  if (dropped.length > 0 && !dupWarnedMethods.has(method)) {
+    dupWarnedMethods.add(method);
+    console.warn(
+      `[HostBridge] ${method}: dropped case-duplicate RPC param keys: ${dropped.join(', ')}`
+    );
+  }
+  return clean;
+}
+
+const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/;
+const JSON_DUP_RE = /Cannot convert the JSON string|duplicated keys|无法转换 JSON/i;
+
+/**
+ * Maps raw host / transport errors to short plain-Chinese messages for toasts.
+ * With `actionLabel` (e.g. '还原失败') the result reads `还原失败：<reason>` and the generic
+ * '后台执行失败' prefix is replaced by the label.
+ */
+export function friendlyHostError(err: unknown, actionLabel?: string): string {
+  const raw = (err instanceof Error ? err.message : String(err ?? '')).trim();
+  const label = (actionLabel || '').trim();
+  const withLabel = (reason: string) => (label ? `${label}：${reason}` : reason);
+  if (!raw) return label || '后台执行失败';
+  if (raw.includes('宿主调用超时')) return withLabel('后台响应超时，请稍后重试');
+  if (JSON_DUP_RE.test(raw)) {
+    return withLabel('请求格式无法被后台识别（参数重复），请更新到最新版本');
+  }
+  if (CJK_RE.test(raw)) return withLabel(raw);
+  return label ? `${label}：${raw}` : `后台执行失败：${raw}`;
+}
+
 export function hostRpc<T = any>(
   method: HostRpcMethod,
   params?: Record<string, unknown>,
   timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS
 ): Promise<T> {
+  const cleanParams = sanitizeRpcParams(method, params);
   if (!isWebView2Runtime()) {
-    return handleDevFallbackRpc<T>(method, params);
+    return handleDevFallbackRpc<T>(method, cleanParams);
   }
 
   ensureWebViewListener();
@@ -862,7 +976,7 @@ export function hostRpc<T = any>(
     type: 'rpc_request',
     id,
     method,
-    params: params ?? {},
+    params: cleanParams,
   };
 
   return new Promise<T>((resolve, reject) => {

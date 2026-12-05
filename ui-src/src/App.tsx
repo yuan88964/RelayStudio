@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type {
   EffectiveTheme,
   HostInfraBundle,
+  OAuthGrantLifetime,
+  OAuthPermissionLevel,
   PaneMemoryItem,
+  PendingOAuthRequest,
   PlatformId,
   StudioSessionCard,
   StudioSnapshot,
@@ -11,6 +14,7 @@ import type {
 } from './types/contracts';
 import {
   extractInfraBundle,
+  friendlyHostError,
   getSystemPrefersDark,
   hostRpc,
   notifySmokeReady,
@@ -20,10 +24,12 @@ import {
   syncThemeDom,
 } from './services/hostBridge';
 import {
+  fetchOAuthPending,
   fetchSnapshot,
   mergeQueueDigestIntoSnapshot,
   postStudioAction,
   StudioEventStream,
+  submitOAuthDecision,
 } from './services/studioHub';
 import { Titlebar, type TunnelHubTab } from './components/Titlebar';
 import { TaskRail, type PendingPurgeItem } from './components/TaskRail';
@@ -35,6 +41,7 @@ import {
 } from './components/GlobalSettingsPopover';
 import {
   ArchiveDialog,
+  OAuthConsentDialog,
   SentHistoryDialog,
   SessionDetailDialog,
 } from './components/Dialogs';
@@ -176,6 +183,8 @@ export function App() {
   const [archiveDialogOpen, setArchiveDialogOpen] = useState(false);
   const [sentHistorySessionKey, setSentHistorySessionKey] = useState<string | null>(null);
   const [detailSessionKey, setDetailSessionKey] = useState<string | null>(null);
+  const [pendingOAuthRequests, setPendingOAuthRequests] = useState<PendingOAuthRequest[]>([]);
+  const [oauthDecisionBusy, setOauthDecisionBusy] = useState(false);
 
   // Top-Center Single QuickToast (`2200ms` auto-hide)
   const [toast, setToast] = useState<QuickToastState | null>(null);
@@ -339,6 +348,38 @@ export function App() {
     [applyThemeState]
   );
 
+  const lastWokenOAuthIdRef = useRef<string>('');
+
+  // Interactive-only polling for Ticket 10 desktop OAuth approval requests
+  const pollOAuthPendingNow = useCallback(async (force = false) => {
+    const isSmoke =
+      typeof window !== 'undefined' &&
+      window.location.search.toLowerCase().includes('smoke');
+    if (isSmoke || (!force && !windowVisibleRef.current)) return;
+    const baseUrl = infraRef.current.shieldBaseUrl;
+    const token = infraRef.current.studioToken;
+    if (!baseUrl) return;
+    try {
+      const list = await fetchOAuthPending(baseUrl, token);
+      if (list.length > 0) {
+        const newestId = list[0].request_id;
+        if (newestId && newestId !== lastWokenOAuthIdRef.current) {
+          lastWokenOAuthIdRef.current = newestId;
+          void hostRpc('focus_window').catch(() => {});
+        }
+      } else {
+        lastWokenOAuthIdRef.current = '';
+      }
+      setPendingOAuthRequests((prev) => {
+        const prevSig = prev.map((r) => `${r.request_id}:${r.expires_at}`).join(',');
+        const nextSig = list.map((r) => `${r.request_id}:${r.expires_at}`).join(',');
+        return prevSig === nextSig ? prev : list;
+      });
+    } catch {
+      // Ignore 403/503/offline quietly during background startup
+    }
+  }, []);
+
   // Two-Stage Non-Blocking Startup Hydration (`get_fast_bootstrap` -> immediate UI + SSE -> background `boot_init`)
   useEffect(() => {
     let cancelled = false;
@@ -349,7 +390,10 @@ export function App() {
       infraRef.current.studioToken,
       {
         onSnapshot: (snap) => {
-          if (!cancelled) applyIncomingSnapshot(snap);
+          if (!cancelled) {
+            applyIncomingSnapshot(snap);
+            void pollOAuthPendingNow(true);
+          }
         },
         onQueueDigest: (digest) => {
           if (!cancelled) {
@@ -416,9 +460,9 @@ export function App() {
         window.clearTimeout(highlightTimerRef.current);
       }
     };
-  }, [applyIncomingSnapshot, applyInfraBundle, refreshSnapshotImmediate]);
+  }, [applyIncomingSnapshot, applyInfraBundle, pollOAuthPendingNow, refreshSnapshotImmediate]);
 
-  // Host Push Listener (`lifecycle`, `window_state`, `theme_changed`, `infra_updated`, `toast`, `discard_unsaved_edits`)
+  // Host Push Listener (`lifecycle`, `window_state`, `theme_changed`, `infra_updated`, `toast`, `oauth_pending_wake`, `discard_unsaved_edits`)
   useEffect(() => {
     return subscribeHostMessages((msg) => {
       switch (msg.type) {
@@ -429,6 +473,9 @@ export function App() {
             setWindowMaximized(Boolean(msg.maximized));
           }
           streamRef.current?.setVisible(msg.visible);
+          if (msg.visible) {
+            void pollOAuthPendingNow(true);
+          }
           break;
         }
         case 'window_state': {
@@ -451,6 +498,10 @@ export function App() {
           pushToast(msg.message, msg.level || 'info');
           break;
         }
+        case 'oauth_pending_wake': {
+          void pollOAuthPendingNow(true);
+          break;
+        }
         case 'discard_unsaved_edits': {
           setDiscardSignal((n) => n + 1);
           setActivePopover(null);
@@ -458,7 +509,98 @@ export function App() {
         }
       }
     });
-  }, [applyInfraBundle, applyThemeState, pushToast]);
+  }, [applyInfraBundle, applyThemeState, pollOAuthPendingNow, pushToast]);
+
+  useEffect(() => {
+    const isSmoke =
+      typeof window !== 'undefined' &&
+      window.location.search.toLowerCase().includes('smoke');
+    if (isSmoke || !infra.shieldBaseUrl) return;
+
+    void pollOAuthPendingNow();
+    const timer = window.setInterval(() => {
+      void pollOAuthPendingNow();
+    }, 2_500);
+    return () => window.clearInterval(timer);
+  }, [infra.shieldBaseUrl, infra.studioToken, pollOAuthPendingNow]);
+
+  const activeOAuthRequest = pendingOAuthRequests[0] || null;
+
+  const handleAllowOAuthRequest = useCallback(
+    async (opts: {
+      permission: OAuthPermissionLevel;
+      lifetime: OAuthGrantLifetime;
+      browserTarget: string;
+      copyOnly: boolean;
+    }) => {
+      if (!activeOAuthRequest || oauthDecisionBusy) return;
+      setOauthDecisionBusy(true);
+      const targetReq = activeOAuthRequest;
+      try {
+        const res = await submitOAuthDecision(
+          infraRef.current.shieldBaseUrl,
+          infraRef.current.studioToken,
+          {
+            requestId: targetReq.request_id,
+            decision: 'allow',
+            permission: opts.permission,
+            lifetime: opts.lifetime,
+          }
+        );
+        setPendingOAuthRequests((prev) =>
+          prev.filter((r) => r.request_id !== targetReq.request_id)
+        );
+        if (res.continue_url) {
+          if (opts.copyOnly) {
+            await hostRpc('copy_clipboard', { text: res.continue_url });
+            pushToast('✓ 已允许并复制完成链接，请在刚才的浏览器页面打开完成接入', 'success');
+          } else if (opts.browserTarget && opts.browserTarget !== '__system_default__') {
+            await hostRpc('open_handover_window', {
+              url: res.continue_url,
+              browserProfile: opts.browserTarget,
+            });
+            pushToast('✓ 已允许连接，正在所选浏览器窗口完成最后一步确认', 'success');
+          } else {
+            await hostRpc('open_external_url', { url: res.continue_url });
+            pushToast('✓ 已允许连接，正在浏览器中完成最后一步确认', 'success');
+          }
+        } else {
+          pushToast('✓ 已允许该连接请求', 'success');
+        }
+      } catch (err) {
+        pushToast(friendlyHostError(err, '提交授权决定失败'), 'error');
+        void pollOAuthPendingNow();
+      } finally {
+        setOauthDecisionBusy(false);
+      }
+    },
+    [activeOAuthRequest, oauthDecisionBusy, pollOAuthPendingNow, pushToast]
+  );
+
+  const handleDenyOAuthRequest = useCallback(async () => {
+    if (!activeOAuthRequest || oauthDecisionBusy) return;
+    setOauthDecisionBusy(true);
+    const targetReq = activeOAuthRequest;
+    try {
+      await submitOAuthDecision(
+        infraRef.current.shieldBaseUrl,
+        infraRef.current.studioToken,
+        {
+          requestId: targetReq.request_id,
+          decision: 'deny',
+        }
+      );
+      setPendingOAuthRequests((prev) =>
+        prev.filter((r) => r.request_id !== targetReq.request_id)
+      );
+      pushToast('已拒绝该连接请求', 'info');
+    } catch (err) {
+      pushToast(friendlyHostError(err, '拒绝连接请求失败'), 'error');
+      void pollOAuthPendingNow();
+    } finally {
+      setOauthDecisionBusy(false);
+    }
+  }, [activeOAuthRequest, oauthDecisionBusy, pollOAuthPendingNow, pushToast]);
 
   // OS dark-mode media query + cross-tab storage sync (`dark-mode` / `dark-mode-toggle`: NEVER clear localStorage in matchMedia!)
   useEffect(() => {
@@ -545,7 +687,7 @@ export function App() {
         await refreshSnapshotImmediate();
       } catch (err) {
         pushToast(
-          `彻底删除失败: ${err instanceof Error ? err.message : String(err)}`,
+          friendlyHostError(err, '彻底删除失败'),
           'error'
         );
       }
@@ -822,7 +964,7 @@ export function App() {
           );
         } catch (err) {
           pushToast(
-            `打开网页失败: ${err instanceof Error ? err.message : String(err)}`,
+            friendlyHostError(err, '打开网页失败'),
             'error'
           );
         }
@@ -864,7 +1006,7 @@ export function App() {
         await refreshSnapshotImmediate();
       } catch (err) {
         pushToast(
-          `归档失败: ${err instanceof Error ? err.message : String(err)}`,
+          friendlyHostError(err, '归档失败'),
           'error'
         );
       }
@@ -905,7 +1047,7 @@ export function App() {
           pushToast('↺ 已还原任务并在工作台打开', 'success');
         } catch (err) {
           pushToast(
-            `还原失败: ${err instanceof Error ? err.message : String(err)}`,
+            friendlyHostError(err, '还原失败'),
             'error'
           );
         }
@@ -1097,6 +1239,7 @@ export function App() {
           }
         }}
         onManagePublicTunnels={handleManagePublicTunnels}
+        onManageOAuthGrants={() => handleManagePublicTunnels()}
         onClose={() => setActivePopover(null)}
         onInfraUpdated={(next) => applyInfraBundle(next, false)}
         onToast={pushToast}
@@ -1162,6 +1305,16 @@ export function App() {
         onArchiveSession={(sessionKey) => archiveByKey(sessionKey)}
         onRefreshSnapshot={() => void refreshSnapshotImmediate()}
         onToast={pushToast}
+      />
+
+      <OAuthConsentDialog
+        open={activeOAuthRequest !== null}
+        request={activeOAuthRequest}
+        browserProfiles={infra.browserProfiles || []}
+        defaultBrowserProfile={infra.engineConfig?.DefaultBrowserProfile}
+        busy={oauthDecisionBusy}
+        onAllow={(opts) => void handleAllowOAuthRequest(opts)}
+        onDeny={() => void handleDenyOAuthRequest()}
       />
 
       {/* Single Top-Center Floating Pill QuickToast (`连接管理.ps1#L927-L932`) */}

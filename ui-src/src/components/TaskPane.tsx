@@ -7,7 +7,7 @@ import type {
   StudioSnapshot,
   TaskStepItem,
 } from '../types/contracts';
-import { hostRpc } from '../services/hostBridge';
+import { friendlyHostError, hostRpc } from '../services/hostBridge';
 import { postStudioAction } from '../services/studioHub';
 import {
   buildChronologicalMilestones,
@@ -284,7 +284,7 @@ export function TaskPane({
       });
       onToast(`↗ 已打开 ${platTitle}（${carrierLabel}）`, 'success');
     } catch (err) {
-      onToast(`打开宿主窗口失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      onToast(friendlyHostError(err, '打开宿主窗口失败'), 'error');
     }
   };
 
@@ -354,7 +354,7 @@ export function TaskPane({
       onToast(nextTitle ? `✓ 已更新会话名称为「${nextTitle}」` : '✓ 已恢复自动会话名称', 'success');
       onRefreshSnapshot();
     } catch (err) {
-      onToast(`保存名称失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      onToast(friendlyHostError(err, '保存名称失败'), 'error');
     } finally {
       setRenamingBusy(false);
     }
@@ -371,7 +371,7 @@ export function TaskPane({
       onToast('已撤回本任务待发指令', 'info');
       onRefreshSnapshot();
     } catch (err) {
-      onToast(`撤回失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      onToast(friendlyHostError(err, '撤回失败'), 'error');
     }
   };
 

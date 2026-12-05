@@ -1,17 +1,21 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type {
   HostInfraBundle,
+  OAuthGrantRecord,
   PlatformId,
   PublicTunnelItem,
   SafeConnectionProfile,
 } from '../types/contracts';
 import {
   extractInfraBundle,
+  friendlyHostError,
   getEffectivePublicTunnels,
   hostRpc,
   resolveBoundPublicTunnel,
 } from '../services/hostBridge';
+import { fetchOAuthGrants } from '../services/studioHub';
 import { AnchoredPopover } from './AnchoredPopover';
+import { describePublicTunnel } from '../utils/publicTunnel';
 
 export type TunnelHubTab = 'chatgpt' | 'gemini' | 'claude' | 'add';
 
@@ -23,6 +27,7 @@ export interface TunnelHubPopoverProps {
   discardSignal?: number;
   onSelectTab: (tab: TunnelHubTab) => void;
   onManagePublicTunnels: (highlightTunnelId?: string) => void;
+  onManageOAuthGrants?: () => void;
   onClose: () => void;
   onInfraUpdated: (nextInfra: HostInfraBundle) => void;
   onToast: (message: string, level?: 'info' | 'success' | 'warning' | 'error') => void;
@@ -96,6 +101,7 @@ export function TunnelHubPopover({
   discardSignal,
   onSelectTab,
   onManagePublicTunnels,
+  onManageOAuthGrants,
   onClose,
   onInfraUpdated,
   onToast,
@@ -131,8 +137,9 @@ export function TunnelHubPopover({
     claude: claudeBound.boundId,
   });
 
-  // Per-profile revealed secret & transient copy checkmark badges
+  // Per-profile revealed secret, OAuth grant summary & transient copy checkmark badges
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, string>>({});
+  const [oauthGrants, setOauthGrants] = useState<OAuthGrantRecord[] | null>(null);
   const [copiedFlags, setCopiedFlags] = useState<Record<string, boolean>>({});
   const copyTimersRef = useRef<Record<string, number>>({});
   const prevDiscardRef = useRef<number | undefined>(discardSignal);
@@ -265,6 +272,23 @@ export function TunnelHubPopover({
   const isChatGpt = activeTab === 'chatgpt';
   const isPubCaller = activeTab === 'gemini' || activeTab === 'claude';
 
+  useEffect(() => {
+    if (!open || !isPubCaller || !infra.shieldBaseUrl) return;
+    const ctrl = new AbortController();
+    void fetchOAuthGrants(infra.shieldBaseUrl, infra.studioToken, ctrl.signal)
+      .then((grants) => {
+        if (!ctrl.signal.aborted) {
+          setOauthGrants(grants);
+        }
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) {
+          setOauthGrants(null);
+        }
+      });
+    return () => ctrl.abort();
+  }, [open, isPubCaller, activeTab, infra.shieldBaseUrl, infra.studioToken]);
+
   const chatgptProfiles = allProfiles.filter((p) => canonicalPlat(p.Platform) === 'chatgpt');
 
   const selectedChatgptProfileId =
@@ -360,16 +384,12 @@ export function TunnelHubPopover({
     try {
       const res = await hostRpc('profile_select', {
         profileId: p.Id,
-        ProfileId: p.Id,
-        id: p.Id,
         platform: 'chatgpt',
-        Platform: 'chatgpt',
         reconnect: false,
-        Reconnect: false,
       });
       await syncInfraFromRpcResult(res);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyAction(null);
     }
@@ -397,27 +417,15 @@ export function TunnelHubPopover({
     try {
       const res = await hostRpc('profile_save', {
         profileId: isCreating ? '' : targetProf?.Id || '',
-        ProfileId: isCreating ? '' : targetProf?.Id || '',
         name: cleanName,
-        Name: cleanName,
         platform: 'chatgpt',
-        Platform: 'chatgpt',
         kind: 'tunnel',
-        Kind: 'tunnel',
         tunnelId: formTunnelId.trim(),
-        TunnelId: formTunnelId.trim(),
         baseUrl: formApiBaseUrl.trim() || 'https://api.openai.com/v1',
-        BaseUrl: formApiBaseUrl.trim() || 'https://api.openai.com/v1',
-        apiBaseUrl: formApiBaseUrl.trim() || 'https://api.openai.com/v1',
-        ApiBaseUrl: formApiBaseUrl.trim() || 'https://api.openai.com/v1',
         apiKey: formApiKey.trim(),
-        ApiKey: formApiKey.trim(),
         enabled: true,
-        Enabled: true,
         setActive: true,
-        SetActive: true,
         connectNow: false,
-        ConnectNow: false,
       });
 
       const nextInfra = await syncInfraFromRpcResult(res);
@@ -447,43 +455,50 @@ export function TunnelHubPopover({
         'success'
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const connectChatgptProfile = async (
+    targetProfileId: string,
+    busyKeyName: string,
+    successToast: string
+  ) => {
+    if (busyAction || !isChatGpt) return;
+    if (!targetProfileId) {
+      onToast('请先新增并保存一条隧道配置', 'warning');
+      return;
+    }
+
+    setBusyAction(busyKeyName);
+    try {
+      await hostRpc('profile_select', {
+        profileId: targetProfileId,
+        platform: 'chatgpt',
+        reconnect: false,
+      });
+      const res = await hostRpc('openai_tunnel_connect', {
+        profileId: targetProfileId,
+      });
+      appliedChatgptProfileId = targetProfileId;
+      updateDirtyRunningIds(() => ({}));
+      await syncInfraFromRpcResult(res);
+      onToast(successToast, 'success');
+    } catch (err) {
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleConnectChatgpt = async () => {
-    if (busyAction || !isChatGpt) return;
-    if (!selectedChatgptProfileId) {
-      onToast('请先新增并保存一条隧道配置', 'warning');
-      return;
-    }
-
-    setBusyAction('connect_tunnel');
-    try {
-      await hostRpc('profile_select', {
-        profileId: selectedChatgptProfileId,
-        ProfileId: selectedChatgptProfileId,
-        id: selectedChatgptProfileId,
-        platform: 'chatgpt',
-        Platform: 'chatgpt',
-        reconnect: false,
-        Reconnect: false,
-      });
-      const res = await hostRpc('openai_tunnel_connect', {
-        profileId: selectedChatgptProfileId,
-        ProfileId: selectedChatgptProfileId,
-      });
-      appliedChatgptProfileId = selectedChatgptProfileId;
-      updateDirtyRunningIds(() => ({}));
-      await syncInfraFromRpcResult(res);
-      onToast('已应用配置并连接 ChatGPT 隧道', 'success');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusyAction(null);
-    }
+    await connectChatgptProfile(
+      selectedChatgptProfileId,
+      'connect_tunnel',
+      '已应用配置并连接 ChatGPT 隧道'
+    );
   };
 
   const handleDisconnectChatgpt = async () => {
@@ -496,7 +511,7 @@ export function TunnelHubPopover({
       await syncInfraFromRpcResult(res);
       onToast('已断开 ChatGPT 隧道', 'info');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyAction(null);
     }
@@ -513,7 +528,7 @@ export function TunnelHubPopover({
       markCopied(`tid_${p.Id}`);
       onToast('已复制隧道编号到剪贴板', 'success');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     }
   };
 
@@ -529,7 +544,6 @@ export function TunnelHubPopover({
     try {
       const res = await hostRpc<any>('profile_get_secret', {
         profileId: p.Id,
-        ProfileId: p.Id,
       });
       const secret = String(res?.secret ?? res?.Secret ?? '');
       if (!secret) {
@@ -538,7 +552,7 @@ export function TunnelHubPopover({
       }
       setRevealedSecrets((prev) => ({ ...prev, [p.Id]: secret }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     }
   };
 
@@ -546,7 +560,6 @@ export function TunnelHubPopover({
     try {
       const res = await hostRpc<any>('profile_get_secret', {
         profileId: p.Id,
-        ProfileId: p.Id,
       });
       const secret = String(res?.secret ?? res?.Secret ?? '');
       if (!secret) {
@@ -557,7 +570,7 @@ export function TunnelHubPopover({
       markCopied(`key_${p.Id}`);
       onToast('已复制完整 Key 到剪贴板', 'success');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     }
   };
 
@@ -574,30 +587,7 @@ export function TunnelHubPopover({
       markCopied(`pub_tid_${tun.Id}`);
       onToast('已复制隧道地址到剪贴板', 'success');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    }
-  };
-
-  const handleToggleRevealOAuthHelper = (tun: PublicTunnelItem) => {
-    const flagKey = `pub_oauth_${tun.Id}`;
-    setRevealedSecrets((prev) => {
-      const next = { ...prev };
-      if (next[flagKey]) {
-        delete next[flagKey];
-      } else {
-        next[flagKey] = 'relaystudio (Client ID / Secret 通用)';
-      }
-      return next;
-    });
-  };
-
-  const handleCopyOAuthHelper = async (tun: PublicTunnelItem) => {
-    try {
-      await hostRpc('copy_clipboard', { text: 'relaystudio' });
-      markCopied(`pub_oauth_cp_${tun.Id}`);
-      onToast('已复制默认密钥 (relaystudio)', 'success');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
     }
   };
 
@@ -615,7 +605,50 @@ export function TunnelHubPopover({
       await syncInfraFromRpcResult(res);
       onToast(`✓ 已将 ${PLATFORM_LABELS[plat]} 切换至「${tun.Name}」`, 'success');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      onToast(friendlyHostError(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleStartPublicTunnelInPlace = async (
+    plat: 'gemini' | 'claude',
+    tun: PublicTunnelItem,
+    alsoBind: boolean
+  ) => {
+    if (busyAction) return;
+    setBusyAction('start_pub_tunnel');
+    try {
+      let res = await hostRpc('public_tunnel_item_connect', { id: tun.Id });
+      if (alsoBind) {
+        res = await hostRpc('platform_bind_public_tunnel', {
+          platform: plat,
+          tunnelId: tun.Id,
+        });
+      }
+      await syncInfraFromRpcResult(res);
+      onToast(
+        alsoBind
+          ? `✓ 已开启并选用「${tun.Name}」`
+          : `✓ 已开启「${tun.Name}」`,
+        'success'
+      );
+    } catch (err) {
+      onToast(friendlyHostError(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleStopPublicTunnelInPlace = async (tun: PublicTunnelItem) => {
+    if (busyAction) return;
+    setBusyAction('stop_pub_tunnel');
+    try {
+      const res = await hostRpc('public_tunnel_item_disconnect', { id: tun.Id });
+      await syncInfraFromRpcResult(res);
+      onToast(`已关闭「${tun.Name}」`, 'info');
+    } catch (err) {
+      onToast(friendlyHostError(err), 'error');
     } finally {
       setBusyAction(null);
     }
@@ -764,27 +797,27 @@ export function TunnelHubPopover({
                   className="th-danger-link is-confirm"
                   disabled={Boolean(busyAction)}
                   onClick={() => {
+                    if (busyAction) return;
                     const delId = targetProf.Id;
                     const delName = targetProf.Name;
-                    setConfirmDeleteId(null);
-                    resetFormState();
                     setBusyAction(`del_${delId}`);
                     void hostRpc('profile_remove', {
                       profileId: delId,
-                      ProfileId: delId,
-                      id: delId,
                     })
                       .then(async (res) => {
+                        // Collapse the inline form only after the host confirmed the removal.
+                        resetFormState();
                         await syncInfraFromRpcResult(res);
                         onToast(`已删除配置「${delName}」`, 'info');
                       })
                       .catch((err) => {
-                        onToast(err instanceof Error ? err.message : String(err), 'error');
+                        // Keep the form expanded (and the confirm state) so the user can retry.
+                        onToast(friendlyHostError(err), 'error');
                       })
                       .finally(() => setBusyAction(null));
                   }}
                 >
-                  确认删除此配置?
+                  {busyAction === `del_${targetProf.Id}` ? '删除中…' : '确认删除此配置?'}
                 </button>
               ) : (
                 <button
@@ -803,6 +836,7 @@ export function TunnelHubPopover({
             <button
               type="button"
               className="th-btn th-btn-secondary"
+              disabled={busyAction === 'profile_save' || Boolean(busyAction?.startsWith('del_'))}
               onClick={() => resetFormState()}
             >
               取消
@@ -853,7 +887,7 @@ export function TunnelHubPopover({
                       onSelectTab(fallbackTab);
                     })
                     .catch((err) => {
-                      onToast(err instanceof Error ? err.message : String(err), 'error');
+                      onToast(friendlyHostError(err), 'error');
                     })
                     .finally(() => setBusyAction(null));
                 }}
@@ -933,7 +967,7 @@ export function TunnelHubPopover({
                         onSelectTab(pm.id);
                       })
                       .catch((err) => {
-                        onToast(err instanceof Error ? err.message : String(err), 'error');
+                        onToast(friendlyHostError(err), 'error');
                       })
                       .finally(() => setBusyAction(null));
                   }}
@@ -1049,17 +1083,44 @@ export function TunnelHubPopover({
                           )}
                         </div>
 
-                        <button
-                          type="button"
-                          className="th-inline-toggle-btn"
-                          aria-expanded={isExpanded}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openInlineEdit(p);
-                          }}
-                        >
-                          {isExpanded ? '收起 ▴' : '✎ 编辑 ▾'}
-                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                          {!isExpanded && (!isRunning || isDirtyRunning) && (
+                            <button
+                              type="button"
+                              className="th-inline-toggle-btn"
+                              disabled={Boolean(busyAction)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void connectChatgptProfile(
+                                  p.Id,
+                                  `connect_${p.Id}`,
+                                  isDirtyRunning
+                                    ? `✓ 已应用配置并重连「${p.Name}」`
+                                    : `✓ 已切换并连接「${p.Name}」`
+                                );
+                              }}
+                            >
+                              {busyAction === `connect_${p.Id}`
+                                ? '连接中…'
+                                : isDirtyRunning
+                                  ? '重连'
+                                  : chatgptRunning
+                                    ? '切换并连接'
+                                    : '连接'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="th-inline-toggle-btn"
+                            aria-expanded={isExpanded}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openInlineEdit(p);
+                            }}
+                          >
+                            {isExpanded ? '收起 ▴' : '✎ 编辑 ▾'}
+                          </button>
+                        </div>
                       </div>
 
                       <div
@@ -1184,22 +1245,23 @@ export function TunnelHubPopover({
           <>
             <div className="th-strips-scroll">
               {publicTunnels.map((tun) => {
+                const state = describePublicTunnel(tun);
                 const isBound = tun.Id === callerBoundId;
                 const isPicked = tun.Id === callerPickedId;
 
                 const stripStateClass =
-                  isBound && tun.Running
+                  isBound && state.isOpen
                     ? 'is-active'
                     : isPicked
                       ? 'is-selected'
                       : '';
 
                 const dotStateClass =
-                  isBound && tun.Running
+                  isBound && state.isOpen
                     ? 'is-running'
                     : isPicked
                       ? 'is-selected'
-                      : tun.Running
+                      : state.isOpen
                         ? 'is-running-subtle'
                         : '';
 
@@ -1209,8 +1271,14 @@ export function TunnelHubPopover({
                   : '未启动（启动后可用）';
 
                 const tidCopied = Boolean(copiedFlags[`pub_tid_${tun.Id}`]);
-                const oauthRevealed = revealedSecrets[`pub_oauth_${tun.Id}`];
-                const oauthCopied = Boolean(copiedFlags[`pub_oauth_cp_${tun.Id}`]);
+                const activePlatGrantCount =
+                  oauthGrants !== null && (activeTab === 'gemini' || activeTab === 'claude')
+                    ? oauthGrants.filter(
+                        (g) =>
+                          (g.status || '').toLowerCase() === 'active' &&
+                          canonicalPlat(g.platform) === activeTab
+                      ).length
+                    : null;
 
                 return (
                   <div
@@ -1222,6 +1290,9 @@ export function TunnelHubPopover({
                           ...prev,
                           [activeTab]: tun.Id,
                         }));
+                        if (state.isOpen && !isBound) {
+                          void handleBindPublicTunnel(activeTab, tun);
+                        }
                       }
                     }}
                   >
@@ -1233,20 +1304,18 @@ export function TunnelHubPopover({
                           {tun.Name}
                         </span>
 
-                        {isBound && tun.Running && (
-                          <span className="th-strip-badge is-active">
-                            当前使用 · 运行中
+                        {isBound && (
+                          <span
+                            className={`th-strip-badge ${
+                              state.isOpen && state.tone === 'ok' ? 'is-active' : 'is-muted'
+                            }`}
+                          >
+                            已选用 · {state.text}
                           </span>
                         )}
 
-                        {isBound && !tun.Running && (
-                          <span className="th-strip-badge is-muted">
-                            当前使用 · 未启动
-                          </span>
-                        )}
-
-                        {!isBound && tun.Running && (
-                          <span className="th-strip-badge is-running-bg">运行中</span>
+                        {!isBound && state.isOpen && (
+                          <span className="th-strip-badge is-running-bg">{state.text}</span>
                         )}
 
                         {isPicked && !isBound && (
@@ -1255,7 +1324,7 @@ export function TunnelHubPopover({
                       </div>
                     </div>
 
-                    {/* Line 2: Endpoint + Web MCP OAuth Helper */}
+                    {/* Line 2: Endpoint + Desktop Authorization Status */}
                     <div
                       className="th-strip-line2 th-meta-row"
                       onClick={(e) => e.stopPropagation()}
@@ -1277,21 +1346,19 @@ export function TunnelHubPopover({
 
                       <span className="th-meta-seg">
                         <span className="th-key-val">
-                          Key: {oauthRevealed || 'relaystudio'}
+                          授权:{' '}
+                          {activePlatGrantCount !== null
+                            ? `${activePlatGrantCount} 个已授权`
+                            : '网页端自动弹窗确认'}
                         </span>
                         <button
                           type="button"
                           className="th-link-btn"
-                          onClick={() => handleToggleRevealOAuthHelper(tun)}
+                          onClick={() =>
+                            (onManageOAuthGrants || (() => onManagePublicTunnels()))()
+                          }
                         >
-                          {oauthRevealed ? '隐藏' : '显示完整'}
-                        </button>
-                        <button
-                          type="button"
-                          className={`th-link-btn ${oauthCopied ? 'is-copied' : ''}`}
-                          onClick={() => void handleCopyOAuthHelper(tun)}
-                        >
-                          {oauthCopied ? '✓ 已复制' : '复制'}
+                          管理已授权应用 →
                         </button>
                       </span>
                     </div>
@@ -1358,42 +1425,80 @@ export function TunnelHubPopover({
                 )}
               </div>
 
-              <div className="th-footer-btns">
-                {!callerPickedTun?.Running ? (
-                  <button
-                    type="button"
-                    className="th-btn th-btn-primary"
-                    disabled={Boolean(busyAction)}
-                    onClick={() => {
-                      onManagePublicTunnels(callerPickedTun?.Id);
-                      onToast('请在「隧道与连接」中点击启动', 'info');
-                    }}
-                  >
-                    启动隧道
-                  </button>
-                ) : callerPickedTun.Id !== callerBoundId ? (
-                  <button
-                    type="button"
-                    className="th-btn th-btn-primary"
-                    disabled={Boolean(busyAction)}
-                    onClick={() => {
-                      if (activeTab === 'gemini' || activeTab === 'claude') {
-                        void handleBindPublicTunnel(activeTab, callerPickedTun);
-                      }
-                    }}
-                  >
-                    {busyAction === 'bind_pub_tunnel' ? '切换中…' : '切换隧道'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="th-btn th-btn-secondary"
-                    disabled
-                  >
-                    当前使用中
-                  </button>
-                )}
-              </div>
+              {(() => {
+                const pickedState = callerPickedTun
+                  ? describePublicTunnel(callerPickedTun)
+                  : null;
+                return (
+                  <div className="th-footer-btns">
+                    <button
+                      type="button"
+                      className="th-link-btn"
+                      style={{ marginRight: 'auto' }}
+                      onClick={() => onManagePublicTunnels(callerPickedTun?.Id)}
+                    >
+                      管理全部隧道…
+                    </button>
+
+                    {callerPickedTun && pickedState && !pickedState.isOpen ? (
+                      <button
+                        type="button"
+                        className="th-btn th-btn-primary"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => {
+                          if (activeTab === 'gemini' || activeTab === 'claude') {
+                            void handleStartPublicTunnelInPlace(
+                              activeTab,
+                              callerPickedTun,
+                              callerPickedTun.Id !== callerBoundId
+                            );
+                          }
+                        }}
+                      >
+                        {busyAction === 'start_pub_tunnel'
+                          ? '启动中…'
+                          : callerPickedTun.Id !== callerBoundId
+                            ? '启动并选用'
+                            : '启动隧道'}
+                      </button>
+                    ) : callerPickedTun &&
+                      pickedState?.isOpen &&
+                      callerPickedTun.Id !== callerBoundId ? (
+                      <button
+                        type="button"
+                        className="th-btn th-btn-primary"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => {
+                          if (activeTab === 'gemini' || activeTab === 'claude') {
+                            void handleBindPublicTunnel(activeTab, callerPickedTun);
+                          }
+                        }}
+                      >
+                        {busyAction === 'bind_pub_tunnel' ? '切换中…' : '切换至此隧道'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="th-btn th-btn-secondary"
+                        disabled
+                      >
+                        已选用此入口
+                      </button>
+                    )}
+
+                    {callerPickedTun && pickedState?.canStop && (
+                      <button
+                        type="button"
+                        className="th-btn th-btn-secondary"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => void handleStopPublicTunnelInPlace(callerPickedTun)}
+                      >
+                        {busyAction === 'stop_pub_tunnel' ? '关闭中…' : '关闭隧道'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </>
         )}

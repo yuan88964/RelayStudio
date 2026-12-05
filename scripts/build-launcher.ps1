@@ -1,8 +1,35 @@
 ﻿param(
-    [string]$OutputPath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'RelayStudio.exe')
+    [string]$OutputPath = ''
 )
 $ErrorActionPreference = 'Stop'
+
+# A11: csc.exe (v4.0.30319) builds a .NET Framework 4.x assembly and MUST reference Windows PowerShell 5.1's
+# Desktop System.Management.Automation.dll -- never PowerShell 7's .NET Core assembly.
+$curPsEdition = if ($PSVersionTable.ContainsKey('PSEdition')) { [string]$PSVersionTable.PSEdition } else { 'Desktop' }
+if ($curPsEdition -ne 'Desktop') {
+    $winPsExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $winPsExe)) {
+        $winPsExe = 'powershell.exe'
+    }
+    $reinvokeArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
+    if ($OutputPath -and $OutputPath.Trim()) {
+        $resolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath.Trim())
+        $reinvokeArgs += @('-OutputPath', $resolvedOut)
+    }
+    & $winPsExe @reinvokeArgs
+    exit $LASTEXITCODE
+}
+
 $repoRoot = Split-Path $PSScriptRoot -Parent
+if (-not $OutputPath -or -not $OutputPath.Trim()) {
+    $OutputPath = Join-Path $repoRoot 'RelayStudio.exe'
+} else {
+    $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath.Trim())
+}
+$outDir = Split-Path $OutputPath -Parent
+if ($outDir -and (-not (Test-Path -LiteralPath $outDir))) {
+    [IO.Directory]::CreateDirectory($outDir) | Out-Null
+}
 $iconPath = Join-Path $repoRoot 'RelayStudio.ico'
 $webviewDir = Join-Path $repoRoot 'bin\webview2'
 $wvCoreDll = Join-Path $webviewDir 'Microsoft.Web.WebView2.Core.dll'
@@ -18,7 +45,10 @@ if (-not (Test-Path -LiteralPath $wvCoreDll) -or -not (Test-Path -LiteralPath $w
     $tempZip = Join-Path ([IO.Path]::GetTempPath()) ('webview2-nuget-' + [Guid]::NewGuid().ToString('N') + '.zip')
     try {
         try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $curProto = [Net.ServicePointManager]::SecurityProtocol
+            if ([int]$curProto -ne 0) {
+                [Net.ServicePointManager]::SecurityProtocol = $curProto -bor [Net.SecurityProtocolType]::Tls12
+            }
         } catch { }
         Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2' -OutFile $tempZip -UseBasicParsing
         Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -186,6 +216,33 @@ namespace RelayStudioLauncher
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+
+        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+        public const uint SWP_SHOWWINDOW = 0x0040;
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("user32.dll")]
+        public static extern bool BringWindowToTop(IntPtr hWnd);
+    }
+
+    internal static class JsonUtil
+    {
+        public static JavaScriptSerializer CreateSerializer()
+        {
+            JavaScriptSerializer ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = int.MaxValue;
+            ser.RecursionLimit = 256;
+            return ser;
+        }
     }
 
     internal sealed class LaunchOptions
@@ -236,7 +293,7 @@ namespace RelayStudioLauncher
 
             if (opts.ForceLegacy)
             {
-                return RunLegacyWpf(opts.BaseDir, opts.StartMinimized);
+                return RunLegacyWpf(opts);
             }
 
             string bridgePath = Path.Combine(opts.BaseDir, "HostBridge.ps1");
@@ -249,7 +306,7 @@ namespace RelayStudioLauncher
                     WriteSmokeError(opts.SmokeReceiptPath, "Missing HostBridge.ps1 or ui/index.html");
                     return 1;
                 }
-                return RunLegacyWpf(opts.BaseDir, opts.StartMinimized);
+                return RunLegacyWpf(opts);
             }
 
             string wvVersion = string.Empty;
@@ -260,7 +317,7 @@ namespace RelayStudioLauncher
                     WriteSmokeError(opts.SmokeReceiptPath, "WebView2 Evergreen Runtime unavailable");
                     return 1;
                 }
-                return RunLegacyWpf(opts.BaseDir, opts.StartMinimized);
+                return RunLegacyWpf(opts);
             }
 
             if (opts.SmokeTest || opts.Isolated)
@@ -427,7 +484,7 @@ namespace RelayStudioLauncher
             {
                 string dir = Path.GetDirectoryName(receiptPath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                JavaScriptSerializer ser = new JavaScriptSerializer();
+                JavaScriptSerializer ser = JsonUtil.CreateSerializer();
                 Dictionary<string, object> payload = new Dictionary<string, object>();
                 payload["ok"] = false;
                 payload["error"] = errorMsg ?? "Unknown error";
@@ -474,7 +531,7 @@ namespace RelayStudioLauncher
                     WriteSmokeError(opts.SmokeReceiptPath, ex.ToString());
                     return 1;
                 }
-                return RunLegacyWpf(opts.BaseDir, opts.StartMinimized);
+                return RunLegacyWpf(opts);
             }
         }
 
@@ -486,7 +543,7 @@ namespace RelayStudioLauncher
             {
                 try
                 {
-                    JavaScriptSerializer ser = new JavaScriptSerializer();
+                    JavaScriptSerializer ser = JsonUtil.CreateSerializer();
                     Dictionary<string, object> raw = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(layoutPath, Encoding.UTF8));
                     if (raw != null)
                     {
@@ -539,9 +596,48 @@ namespace RelayStudioLauncher
             return false;
         }
 
-        private static int RunLegacyWpf(string baseDir, bool startMinimized)
+        private static int RunLegacyWpf(LaunchOptions opts)
         {
-            string scriptPath = Path.Combine(baseDir, "连接管理.ps1");
+            // The legacy script cannot preserve these modern launch constraints.
+            // Reject before locating the script, creating a runspace or displaying a dialog.
+            string unsupportedReason = null;
+            if (opts == null)
+            {
+                unsupportedReason = "Legacy WPF fallback requires complete launch options.";
+            }
+            else if (opts.Isolated || opts.SkipBootServices || opts.SmokeTest)
+            {
+                unsupportedReason = "Legacy WPF fallback cannot preserve isolated, skip-boot-services or smoke-test mode.";
+            }
+            else
+            {
+                try
+                {
+                    string defaultDataRoot = Path.GetFullPath(Path.Combine(opts.BaseDir, "data"))
+                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    string requestedDataRoot = Path.GetFullPath(opts.DataRoot)
+                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (!string.Equals(defaultDataRoot, requestedDataRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        unsupportedReason = "Legacy WPF fallback cannot preserve a custom data root.";
+                    }
+                }
+                catch
+                {
+                    unsupportedReason = "Legacy WPF fallback requires a valid default data root.";
+                }
+            }
+            if (unsupportedReason != null)
+            {
+                if (opts != null && opts.SmokeTest)
+                {
+                    WriteSmokeError(opts.SmokeReceiptPath, unsupportedReason);
+                }
+                try { Console.Error.WriteLine(unsupportedReason); } catch { }
+                return 1;
+            }
+
+            string scriptPath = Path.Combine(opts.BaseDir, "连接管理.ps1");
             if (!File.Exists(scriptPath))
             {
                 MessageBox.Show("未找到主程序脚本: " + scriptPath, "RelayStudio", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -557,15 +653,24 @@ namespace RelayStudioLauncher
                     using (PowerShell ps = PowerShell.Create())
                     {
                         ps.Runspace = rs;
-                        ps.AddCommand("Set-ExecutionPolicy")
-                          .AddParameter("Scope", "Process")
-                          .AddParameter("ExecutionPolicy", "Bypass")
-                          .AddParameter("Force", true)
-                          .Invoke();
+                        try
+                        {
+                            ps.AddScript(
+                                "try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch { }; " +
+                                "$utf8NoBom = New-Object System.Text.UTF8Encoding($false); " +
+                                "$global:OutputEncoding = $utf8NoBom; " +
+                                "try { [Console]::OutputEncoding = $utf8NoBom } catch { }; " +
+                                "try { [Console]::InputEncoding = $utf8NoBom } catch { }",
+                                false
+                            );
+                            ps.Invoke();
+                        }
+                        catch { }
+                        ps.Streams.Error.Clear();
                         ps.Commands.Clear();
 
                         ps.AddCommand(scriptPath);
-                        if (startMinimized)
+                        if (opts.StartMinimized)
                         {
                             ps.AddParameter("StartMinimized", true);
                         }
@@ -584,13 +689,31 @@ namespace RelayStudioLauncher
 
     internal sealed class HostRunspaceWorker : IDisposable
     {
+        private sealed class RpcWorkItem
+        {
+            public string RequestId;
+            public string RequestJson;
+            public Action<string> OnCompleted;
+        }
+
         private readonly LaunchOptions _opts;
-        private readonly BlockingCollection<Action> _queue = new BlockingCollection<Action>();
+        private readonly ConcurrentQueue<RpcWorkItem> _rpcQueue = new ConcurrentQueue<RpcWorkItem>();
+        private readonly AutoResetEvent _workSignal = new AutoResetEvent(false);
         private readonly Thread _thread;
         private readonly ManualResetEventSlim _readyEvent = new ManualResetEventSlim(false);
+        private Action<string> _pendingGuardianCallback;
+        private int _activeRpcCount;
         private Runspace _runspace;
         private Exception _initError;
         private volatile bool _disposed;
+
+        public bool HasPendingRpc
+        {
+            get
+            {
+                return _rpcQueue.Count > 0 || Interlocked.CompareExchange(ref _activeRpcCount, 0, 0) > 0;
+            }
+        }
 
         public HostRunspaceWorker(LaunchOptions opts)
         {
@@ -614,17 +737,35 @@ namespace RelayStudioLauncher
                 using (PowerShell ps = PowerShell.Create())
                 {
                     ps.Runspace = _runspace;
-                    ps.AddCommand("Set-ExecutionPolicy")
-                      .AddParameter("Scope", "Process")
-                      .AddParameter("ExecutionPolicy", "Bypass")
-                      .AddParameter("Force", true)
-                      .Invoke();
+                    // A10: Group Policy ExecutionPolicy overrides or missing console handles in winexe must never abort init.
+                    try
+                    {
+                        ps.AddScript(
+                            "try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch { }; " +
+                            "$utf8NoBom = New-Object System.Text.UTF8Encoding($false); " +
+                            "$global:OutputEncoding = $utf8NoBom; " +
+                            "try { [Console]::OutputEncoding = $utf8NoBom } catch { }; " +
+                            "try { [Console]::InputEncoding = $utf8NoBom } catch { }",
+                            false
+                        );
+                        ps.Invoke();
+                    }
+                    catch { }
+                    ps.Streams.Error.Clear();
                     ps.Commands.Clear();
 
                     string bridgePath = Path.Combine(_opts.BaseDir, "HostBridge.ps1");
                     string dotSourceScript = ". '" + bridgePath.Replace("'", "''") + "'";
                     ps.AddScript(dotSourceScript, false);
                     ps.Invoke();
+                    if (ps.HadErrors)
+                    {
+                        string loadErr = CollectPsStreamErrors(ps);
+                        if (!string.IsNullOrEmpty(loadErr))
+                        {
+                            throw new InvalidOperationException("HostBridge.ps1 load failed: " + loadErr);
+                        }
+                    }
                     ps.Commands.Clear();
 
                     ps.AddCommand("Initialize-RelayHostBridge")
@@ -655,14 +796,65 @@ namespace RelayStudioLauncher
                 return;
             }
 
-            foreach (Action job in _queue.GetConsumingEnumerable())
+            while (!_disposed)
             {
+                RpcWorkItem rpcItem;
+                while (!_disposed && _rpcQueue.TryDequeue(out rpcItem))
+                {
+                    if (rpcItem == null) continue;
+                    Interlocked.Increment(ref _activeRpcCount);
+                    try
+                    {
+                        string responseJson = InvokeRpcCommand(rpcItem.RequestJson, rpcItem.RequestId);
+                        if (rpcItem.OnCompleted != null)
+                        {
+                            rpcItem.OnCompleted(responseJson);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (rpcItem.OnCompleted != null)
+                        {
+                            try
+                            {
+                                string fallbackId = !string.IsNullOrEmpty(rpcItem.RequestId)
+                                    ? rpcItem.RequestId
+                                    : ExtractRequestId(rpcItem.RequestJson);
+                                rpcItem.OnCompleted(BuildRpcErrorJson(fallbackId, ex.Message));
+                            }
+                            catch { }
+                        }
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _activeRpcCount);
+                    }
+                }
+
                 if (_disposed) break;
+
+                // A9: Skip/defer periodic guardian tick whenever UI RPC requests are pending in _rpcQueue.
+                Action<string> guardianCb = Interlocked.Exchange(ref _pendingGuardianCallback, null);
+                if (guardianCb != null)
+                {
+                    if (_rpcQueue.Count > 0)
+                    {
+                        try { guardianCb("{\"changed\":false,\"skipped\":true}"); } catch { }
+                        continue;
+                    }
+                    string tickJson = InvokeGuardianTickCommand();
+                    try { guardianCb(tickJson); } catch { }
+                    continue;
+                }
+
                 try
                 {
-                    job();
+                    _workSignal.WaitOne(250);
                 }
-                catch { }
+                catch
+                {
+                    break;
+                }
             }
 
             if (_runspace != null)
@@ -671,6 +863,7 @@ namespace RelayStudioLauncher
                 try { _runspace.Dispose(); } catch { }
                 _runspace = null;
             }
+            try { _workSignal.Dispose(); } catch { }
         }
 
         public void WaitReady(int timeoutMs)
@@ -684,75 +877,216 @@ namespace RelayStudioLauncher
 
         public void EnqueueRpc(string requestJson, Action<string> onCompleted)
         {
+            EnqueueRpcWithId(null, requestJson, onCompleted);
+        }
+
+        public void EnqueueRpcWithId(string requestId, string requestJson, Action<string> onCompleted)
+        {
             if (_disposed) return;
             try
             {
-                _queue.Add(delegate
-                {
-                    string responseJson = InvokePsStringCommand("Invoke-RelayHostRpc", "RequestJson", requestJson);
-                    if (onCompleted != null)
-                    {
-                        onCompleted(responseJson);
-                    }
-                });
+                RpcWorkItem item = new RpcWorkItem();
+                item.RequestId = requestId;
+                item.RequestJson = requestJson;
+                item.OnCompleted = onCompleted;
+                _rpcQueue.Enqueue(item);
+                _workSignal.Set();
             }
             catch { }
         }
 
         public void EnqueueGuardianTick(Action<string> onCompleted)
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                if (onCompleted != null)
+                {
+                    try { onCompleted("{\"changed\":false}"); } catch { }
+                }
+                return;
+            }
+            // A9: Do not enqueue a background guardian probe behind active or pending UI RPCs.
+            if (HasPendingRpc)
+            {
+                if (onCompleted != null)
+                {
+                    try { onCompleted("{\"changed\":false,\"skipped\":true}"); } catch { }
+                }
+                return;
+            }
             try
             {
-                _queue.Add(delegate
+                Action<string> prev = Interlocked.Exchange(ref _pendingGuardianCallback, onCompleted);
+                if (prev != null)
                 {
-                    string tickJson = InvokePsStringCommand("Invoke-RelayHostGuardianTickJson", null, null);
-                    if (onCompleted != null)
-                    {
-                        onCompleted(tickJson);
-                    }
-                });
+                    try { prev("{\"changed\":false,\"skipped\":true}"); } catch { }
+                }
+                _workSignal.Set();
             }
-            catch { }
+            catch
+            {
+                if (onCompleted != null)
+                {
+                    try { onCompleted("{\"changed\":false}"); } catch { }
+                }
+            }
         }
 
-        private string InvokePsStringCommand(string commandName, string paramName, object paramVal)
+        private static string ExtractRequestId(string requestJson)
+        {
+            if (string.IsNullOrWhiteSpace(requestJson)) return string.Empty;
+            try
+            {
+                JavaScriptSerializer ser = JsonUtil.CreateSerializer();
+                Dictionary<string, object> raw = ser.Deserialize<Dictionary<string, object>>(requestJson);
+                if (raw != null)
+                {
+                    if (raw.ContainsKey("id") && raw["id"] != null) return raw["id"].ToString();
+                    foreach (KeyValuePair<string, object> kv in raw)
+                    {
+                        if (string.Equals(kv.Key, "id", StringComparison.OrdinalIgnoreCase) && kv.Value != null)
+                        {
+                            return kv.Value.ToString();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return string.Empty;
+        }
+
+        private static string CollectPsStreamErrors(PowerShell ps)
+        {
+            if (ps == null || !ps.HadErrors || ps.Streams == null || ps.Streams.Error == null || ps.Streams.Error.Count == 0)
+            {
+                return string.Empty;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < ps.Streams.Error.Count; i++)
+            {
+                ErrorRecord rec = ps.Streams.Error[i];
+                if (rec == null) continue;
+                string line = (rec.Exception != null && !string.IsNullOrEmpty(rec.Exception.Message))
+                    ? rec.Exception.Message
+                    : rec.ToString();
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                if (sb.Length > 0) sb.Append("; ");
+                sb.Append(line.Trim());
+            }
+            return sb.ToString();
+        }
+
+        private static string BuildRpcErrorJson(string reqId, string errMsg)
+        {
+            string cleanMsg = string.IsNullOrWhiteSpace(errMsg)
+                ? "PowerShell host command failed without output."
+                : errMsg.Trim();
+            JavaScriptSerializer ser = JsonUtil.CreateSerializer();
+            Dictionary<string, object> errObj = new Dictionary<string, object>();
+            errObj["code"] = "HOST_PS_ERROR";
+            errObj["message"] = cleanMsg;
+
+            Dictionary<string, object> env = new Dictionary<string, object>();
+            env["type"] = "rpc_response";
+            env["id"] = reqId ?? string.Empty;
+            env["ok"] = false;
+            env["error"] = "[HOST_PS_ERROR] " + cleanMsg;
+            env["errorCode"] = "HOST_PS_ERROR";
+            env["errorDetail"] = errObj;
+            return ser.Serialize(env);
+        }
+
+        private string InvokeRpcCommand(string requestJson, string knownReqId)
+        {
+            string reqId = !string.IsNullOrEmpty(knownReqId) ? knownReqId : ExtractRequestId(requestJson);
+            try
+            {
+                using (PowerShell ps = PowerShell.Create())
+                {
+                    ps.Runspace = _runspace;
+                    ps.AddCommand("Invoke-RelayHostRpc");
+                    ps.AddParameter("RequestJson", requestJson ?? string.Empty);
+                    var results = ps.Invoke();
+
+                    string rawOut = null;
+                    if (results != null && results.Count > 0)
+                    {
+                        for (int i = results.Count - 1; i >= 0; i--)
+                        {
+                            if (results[i] != null && results[i].BaseObject != null)
+                            {
+                                rawOut = results[i].BaseObject.ToString();
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(rawOut))
+                    {
+                        try
+                        {
+                            JavaScriptSerializer ser = JsonUtil.CreateSerializer();
+                            Dictionary<string, object> parsed = ser.Deserialize<Dictionary<string, object>>(rawOut);
+                            if (parsed != null &&
+                                parsed.ContainsKey("type") &&
+                                parsed["type"] != null &&
+                                string.Equals(parsed["type"].ToString(), "rpc_response", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if ((!parsed.ContainsKey("id") || parsed["id"] == null || string.IsNullOrEmpty(parsed["id"].ToString())) &&
+                                    !string.IsNullOrEmpty(reqId))
+                                {
+                                    parsed["id"] = reqId;
+                                    return ser.Serialize(parsed);
+                                }
+                                return rawOut;
+                            }
+                        }
+                        catch { }
+                    }
+
+                    // A13: Empty/invalid output or PowerShell error stream records must return an rpc_response WITH id, never "{}".
+                    string streamErr = CollectPsStreamErrors(ps);
+                    if (!string.IsNullOrEmpty(streamErr))
+                    {
+                        return BuildRpcErrorJson(reqId, streamErr);
+                    }
+                    return BuildRpcErrorJson(reqId, "PowerShell host returned empty or invalid RPC response.");
+                }
+            }
+            catch (Exception ex)
+            {
+                return BuildRpcErrorJson(reqId, ex.Message);
+            }
+        }
+
+        private string InvokeGuardianTickCommand()
         {
             try
             {
                 using (PowerShell ps = PowerShell.Create())
                 {
                     ps.Runspace = _runspace;
-                    ps.AddCommand(commandName);
-                    if (!string.IsNullOrEmpty(paramName))
-                    {
-                        ps.AddParameter(paramName, paramVal);
-                    }
+                    ps.AddCommand("Invoke-RelayHostGuardianTickJson");
                     var results = ps.Invoke();
-                    if (results != null && results.Count > 0 && results[results.Count - 1] != null)
+                    if (results != null && results.Count > 0 && results[results.Count - 1] != null && results[results.Count - 1].BaseObject != null)
                     {
-                        return results[results.Count - 1].BaseObject.ToString();
+                        string rawOut = results[results.Count - 1].BaseObject.ToString();
+                        if (!string.IsNullOrWhiteSpace(rawOut))
+                        {
+                            return rawOut;
+                        }
                     }
                 }
             }
-            catch (Exception ex)
-            {
-                JavaScriptSerializer ser = new JavaScriptSerializer();
-                Dictionary<string, object> err = new Dictionary<string, object>();
-                err["type"] = "rpc_response";
-                err["id"] = "";
-                err["ok"] = false;
-                err["error"] = ex.Message;
-                return ser.Serialize(err);
-            }
-            return "{}";
+            catch { }
+            return "{\"changed\":false}";
         }
 
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
-            try { _queue.CompleteAdding(); } catch { }
+            try { _workSignal.Set(); } catch { }
         }
     }
 
@@ -776,6 +1110,9 @@ namespace RelayStudioLauncher
         private System.Windows.Forms.Timer _guardianTimer;
         private System.Windows.Forms.Timer _smokeTimeoutTimer;
         private System.Windows.Forms.Timer _smokeFallbackProbeTimer;
+        private System.Windows.Forms.Timer _oauthWakeTimer;
+        private string _lastOAuthFileSig;
+        private readonly HashSet<string> _seenOAuthWakeIds = new HashSet<string>(StringComparer.Ordinal);
         private Thread _ipcRestoreThread;
 
         private string _themeMode;
@@ -797,8 +1134,7 @@ namespace RelayStudioLauncher
             _restoreEvent = restoreEvent;
             _themeMode = init.ThemeMode;
             _isDarkTheme = init.IsDark;
-            _json = new JavaScriptSerializer();
-            _json.MaxJsonLength = int.MaxValue;
+            _json = JsonUtil.CreateSerializer();
 
             this.Text = "RelayStudio · 智能体接力与多栏工作台";
             this.AutoScaleMode = AutoScaleMode.None;
@@ -866,6 +1202,13 @@ namespace RelayStudioLauncher
                 _guardianTimer = new System.Windows.Forms.Timer();
                 _guardianTimer.Interval = 10000;
                 _guardianTimer.Tick += OnGuardianTimerTick;
+            }
+
+            if (!_opts.SmokeTest && !string.IsNullOrEmpty(_opts.DataRoot))
+            {
+                _oauthWakeTimer = new System.Windows.Forms.Timer();
+                _oauthWakeTimer.Interval = 700;
+                _oauthWakeTimer.Tick += OnOAuthWakeTimerTick;
             }
 
             if (_opts.SmokeTest)
@@ -1097,6 +1440,10 @@ namespace RelayStudioLauncher
                 {
                     _guardianTimer.Start();
                 }
+                if (_oauthWakeTimer != null)
+                {
+                    _oauthWakeTimer.Start();
+                }
             }
             catch (Exception ex)
             {
@@ -1243,6 +1590,7 @@ namespace RelayStudioLauncher
             _smokeCompleted = true;
             if (_smokeTimeoutTimer != null) _smokeTimeoutTimer.Stop();
             if (_smokeFallbackProbeTimer != null) _smokeFallbackProbeTimer.Stop();
+            if (_oauthWakeTimer != null) _oauthWakeTimer.Stop();
 
             if (ok && receiptData != null)
             {
@@ -1511,6 +1859,16 @@ namespace RelayStudioLauncher
                 return;
             }
 
+            if (string.Equals(method, "focus_window", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!_opts.SmokeTest)
+                {
+                    BringWindowToFrontForApproval();
+                }
+                PostRpcSuccess(id, CreateOkDict());
+                return;
+            }
+
             if (string.Equals(method, "copy_clipboard", StringComparison.OrdinalIgnoreCase))
             {
                 try
@@ -1564,7 +1922,7 @@ namespace RelayStudioLauncher
                 rawJson = _json.Serialize(msg);
             }
 
-            _worker.EnqueueRpc(rawJson, delegate(string respJson)
+            _worker.EnqueueRpcWithId(id, rawJson, delegate(string respJson)
             {
                 if (this.IsDisposed) return;
                 try
@@ -2058,9 +2416,16 @@ namespace RelayStudioLauncher
             catch { }
         }
 
-        public void RestoreFromTray()
+        public void BringWindowToFrontForApproval()
         {
-            _suspendTimer.Stop();
+            if (_exiting || this.IsDisposed || _opts.SmokeTest)
+            {
+                return;
+            }
+            if (_suspendTimer != null)
+            {
+                _suspendTimer.Stop();
+            }
             try
             {
                 if (_coreReady && _webView != null && !_webView.IsDisposed && _webView.CoreWebView2 != null)
@@ -2083,15 +2448,181 @@ namespace RelayStudioLauncher
             {
                 this.WindowState = FormWindowState.Normal;
             }
+
+            IntPtr hwnd = this.Handle;
             try
             {
-                NativeMethods.ShowWindow(this.Handle, NativeMethods.SW_SHOW);
-                NativeMethods.SetForegroundWindow(this.Handle);
+                int cmd = NativeMethods.IsIconic(hwnd) ? NativeMethods.SW_RESTORE : NativeMethods.SW_SHOW;
+                NativeMethods.ShowWindow(hwnd, cmd);
             }
             catch { }
-            this.Activate();
 
-            if (_coreReady && _webView.CoreWebView2 != null)
+            IntPtr fgWnd = IntPtr.Zero;
+            uint fgPid = 0;
+            uint fgTid = 0;
+            uint curTid = 0;
+            bool attached = false;
+            try
+            {
+                fgWnd = NativeMethods.GetForegroundWindow();
+                fgTid = (fgWnd != IntPtr.Zero) ? NativeMethods.GetWindowThreadProcessId(fgWnd, out fgPid) : 0;
+                curTid = NativeMethods.GetCurrentThreadId();
+                if (fgTid != 0 && fgTid != curTid)
+                {
+                    attached = NativeMethods.AttachThreadInput(curTid, fgTid, true);
+                }
+                NativeMethods.SetWindowPos(
+                    hwnd,
+                    NativeMethods.HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_SHOWWINDOW
+                );
+                NativeMethods.SetWindowPos(
+                    hwnd,
+                    NativeMethods.HWND_NOTOPMOST,
+                    0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_SHOWWINDOW
+                );
+                NativeMethods.BringWindowToTop(hwnd);
+                NativeMethods.SetForegroundWindow(hwnd);
+            }
+            catch { }
+            finally
+            {
+                if (attached)
+                {
+                    try { NativeMethods.AttachThreadInput(curTid, fgTid, false); } catch { }
+                }
+            }
+
+            try
+            {
+                this.Activate();
+                if (_webView != null && !_webView.IsDisposed)
+                {
+                    _webView.Focus();
+                }
+            }
+            catch { }
+        }
+
+        private void PostOAuthPendingWake()
+        {
+            try
+            {
+                if (_coreReady && _webView != null && !_webView.IsDisposed && _webView.CoreWebView2 != null)
+                {
+                    Dictionary<string, object> wake = new Dictionary<string, object>();
+                    wake["type"] = "oauth_pending_wake";
+                    PostObjectToWeb(wake);
+                }
+            }
+            catch { }
+        }
+
+        private bool CheckPendingDesktopOAuthRequests(bool onlyWhenNew)
+        {
+            if (_exiting || _opts.SmokeTest || string.IsNullOrEmpty(_opts.DataRoot))
+            {
+                return false;
+            }
+            string authPath = Path.Combine(_opts.DataRoot, "oauth-authorization-v2.json");
+            if (!File.Exists(authPath))
+            {
+                _lastOAuthFileSig = null;
+                _seenOAuthWakeIds.Clear();
+                return false;
+            }
+            string sig = null;
+            try
+            {
+                FileInfo fi = new FileInfo(authPath);
+                sig = fi.LastWriteTimeUtc.Ticks.ToString() + ":" + fi.Length.ToString();
+            }
+            catch
+            {
+                return false;
+            }
+            if (onlyWhenNew && sig == _lastOAuthFileSig)
+            {
+                return false;
+            }
+
+            string raw = null;
+            Dictionary<string, object> root = null;
+            try
+            {
+                raw = File.ReadAllText(authPath, Encoding.UTF8);
+                root = _json.DeserializeObject(raw) as Dictionary<string, object>;
+                _lastOAuthFileSig = sig;
+            }
+            catch
+            {
+                return false;
+            }
+            if (root == null || !root.ContainsKey("requests"))
+            {
+                _seenOAuthWakeIds.Clear();
+                return false;
+            }
+            Dictionary<string, object> requests = root["requests"] as Dictionary<string, object>;
+            if (requests == null)
+            {
+                _seenOAuthWakeIds.Clear();
+                return false;
+            }
+
+            long nowUnix = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            List<string> activeIds = new List<string>();
+            bool hasNew = false;
+            foreach (KeyValuePair<string, object> kv in requests)
+            {
+                Dictionary<string, object> row = kv.Value as Dictionary<string, object>;
+                if (row == null) continue;
+                string status = row.ContainsKey("status") && row["status"] != null ? row["status"].ToString() : "";
+                string platform = row.ContainsKey("platform") && row["platform"] != null ? row["platform"].ToString() : "";
+                if (!string.Equals(status, "pending", StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.Equals(platform, "chatgpt", StringComparison.OrdinalIgnoreCase)) continue;
+                long exp = 0;
+                if (row.ContainsKey("expires_at") && row["expires_at"] != null)
+                {
+                    try { exp = Convert.ToInt64(row["expires_at"]); } catch { exp = 0; }
+                }
+                if (exp <= nowUnix) continue;
+                string rid = kv.Key;
+                activeIds.Add(rid);
+                if (!_seenOAuthWakeIds.Contains(rid))
+                {
+                    hasNew = true;
+                }
+            }
+
+            _seenOAuthWakeIds.Clear();
+            foreach (string aid in activeIds)
+            {
+                _seenOAuthWakeIds.Add(aid);
+            }
+            return onlyWhenNew ? hasNew : (activeIds.Count > 0);
+        }
+
+        private void OnOAuthWakeTimerTick(object sender, EventArgs e)
+        {
+            if (CheckPendingDesktopOAuthRequests(true))
+            {
+                BringWindowToFrontForApproval();
+                PostOAuthPendingWake();
+            }
+        }
+
+        public void RestoreFromTray()
+        {
+            BringWindowToFrontForApproval();
+            if (CheckPendingDesktopOAuthRequests(false))
+            {
+                PostOAuthPendingWake();
+            }
+
+            if (_coreReady && _webView != null && !_webView.IsDisposed && _webView.CoreWebView2 != null)
             {
                 Dictionary<string, object> push = new Dictionary<string, object>();
                 push["type"] = "lifecycle";
@@ -2104,6 +2635,7 @@ namespace RelayStudioLauncher
         private void OnGuardianTimerTick(object sender, EventArgs e)
         {
             if (_guardianInFlight || _exiting || this.IsDisposed) return;
+            if (_worker == null || _worker.HasPendingRpc) return;
             _guardianInFlight = true;
             _worker.EnqueueGuardianTick(delegate(string tickJson)
             {
@@ -2146,6 +2678,7 @@ namespace RelayStudioLauncher
             if (_guardianTimer != null) _guardianTimer.Stop();
             if (_smokeTimeoutTimer != null) _smokeTimeoutTimer.Stop();
             if (_smokeFallbackProbeTimer != null) _smokeFallbackProbeTimer.Stop();
+            if (_oauthWakeTimer != null) _oauthWakeTimer.Stop();
 
             if (!_opts.SmokeTest)
             {
@@ -2167,6 +2700,7 @@ namespace RelayStudioLauncher
 '@
 
 $tmpCs = Join-Path ([IO.Path]::GetTempPath()) ("RelayStudioLauncher-" + [Guid]::NewGuid().ToString('N') + ".cs")
+$tmpOutExe = Join-Path ([IO.Path]::GetTempPath()) ("RelayStudio-" + [Guid]::NewGuid().ToString('N') + ".exe")
 try {
     [IO.File]::WriteAllText($tmpCs, $csSource, (New-Object Text.UTF8Encoding($true)))
     $cscArgs = @(
@@ -2174,7 +2708,7 @@ try {
         '/target:winexe',
         '/platform:x64',
         '/optimize+',
-        "/out:$OutputPath",
+        "/out:$tmpOutExe",
         "/reference:$smaAssembly",
         "/reference:$wvCoreDll",
         "/reference:$wvWinFormsDll",
@@ -2190,9 +2724,31 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "csc.exe 编译失败 (ExitCode=$LASTEXITCODE)"
     }
+    $outParent = Split-Path -Parent $OutputPath
+    if ($outParent -and -not (Test-Path -LiteralPath $outParent)) {
+        [IO.Directory]::CreateDirectory($outParent) | Out-Null
+    }
+    if (Test-Path -LiteralPath $OutputPath) {
+        try {
+            Remove-Item -LiteralPath $OutputPath -Force -ErrorAction Stop
+        } catch {
+            $driveRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($OutputPath))
+            $stagingDir = if ($driveRoot) { Join-Path $driveRoot 'Temp' } else { Join-Path $outParent '.staging' }
+            if (-not (Test-Path -LiteralPath $stagingDir)) {
+                [IO.Directory]::CreateDirectory($stagingDir) | Out-Null
+            }
+            $archiveExe = Join-Path $stagingDir ("RelayStudio-running-prev-" + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff') + ".exe")
+            [IO.File]::Move($OutputPath, $archiveExe)
+            Write-Host "Notice: existing running $OutputPath moved aside to $archiveExe"
+        }
+    }
+    [IO.File]::Copy($tmpOutExe, $OutputPath, $true)
     Write-Host "Successfully built WebView2 launcher: $OutputPath"
 } finally {
     if (Test-Path -LiteralPath $tmpCs) {
         Remove-Item -LiteralPath $tmpCs -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $tmpOutExe) {
+        Remove-Item -LiteralPath $tmpOutExe -Force -ErrorAction SilentlyContinue
     }
 }
