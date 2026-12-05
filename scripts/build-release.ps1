@@ -5,6 +5,11 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $distRoot = Join-Path $repoRoot 'dist'
 
+# Reject misleading capability declarations before running native tests or touching dist.
+$annotationGate = Join-Path $repoRoot 'tests\standalone\check_release_annotations.py'
+& python -I -B $annotationGate
+if ($LASTEXITCODE -ne 0) { throw 'Release stopped: advertised tool permissions do not match their declared effects.' }
+
 # Reject a legacy core before replacing any previous release artifacts. This is a
 # real offline MCP handshake and file read, not a version-string check.
 $nativeGate = Join-Path $repoRoot 'tests\test_optional_skill_mcp.py'
