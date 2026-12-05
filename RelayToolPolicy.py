@@ -388,7 +388,7 @@ def filter_tools_payload(raw: bytes, grant: dict) -> bytes:
         # Streamable HTTP permits SSE; filter each JSON data event, including
         # multi-line data frames, rather than leaking the unfiltered list.
         try:
-            blocks = raw.decode().replace("\r\n", "\n").split("\n\n")
+            blocks = raw.decode().replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
             output = []
             for block in blocks:
                 lines = block.splitlines()

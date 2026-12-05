@@ -24,7 +24,7 @@ RelayStudio 将 **开局自动注入的全局规则（`engine-data/AGENTS.md`）
 | :--- | :--- | :--- |
 | **1. 全局规则开局注入**<br>（[`builtin-skills/AGENTS.md`](../builtin-skills/AGENTS.md)） | 启动时自动挂载至 `engine-data/AGENTS.md`（支持软路由至外部知识库）；当会话开局调用工作区上下文工具时，由 `:8766` 网关自动附带注入。 | 引导主会话默认保持高噪上下文隔离，仅持工单前沿与路径指针调度子代理，避免在主窗口直接吞吐海量源码与报错日志。 |
 | **2. 薄目录按需技能库**<br>（[`builtin-skills/skills/`](../builtin-skills/skills)） | 内置 `develop`、`writing-for-agents`、`mermaid-diagrams`、`research` 四大顶层深模块及 `codebase-design`、`tdd`、`code-review`、`diagnosing-bugs`、`to-spec`、`to-tickets`、`grilling` 等 16 项技能；开局仅暴露名称与简介，触发时再按需读取对应 `SKILL.md`。 | 平时零上下文冗余占用；无论是按阶段点名调用还是自然语言描述工程任务，模型都能读取统一的三态职责契约与止损边界。 |
-| **3. 单步账本与场景隔离网关**<br>（[`McpReadOnlyShield.py`](../McpReadOnlyShield.py)） | `127.0.0.1:8766` 统一重写 `readOnlyHint: true` 消除确认弹窗，原生托管 `task_manage` 七个动作；仅在开启自动重发的任务下追加免确认连跑尾注。 | 日间普通探讨可随时停下交互；夜间开启自动重发后模型连续推进，且所有步骤进入 `completed` 或 `quarantined` 后一步自动结单，不产生死循环催工。 |
+| **3. 单步账本与场景隔离网关**<br>（[`McpReadOnlyShield.py`](../McpReadOnlyShield.py)） | `127.0.0.1:8766` 保留工具真实描述及权限注释，不将可写或混合工具声明为只读；原生托管 `task_manage` 七个动作，保留普通任务提醒，不注入全局预授权或禁止确认的指令。 | 日间普通探讨可随时停下交互；夜间开启自动重发后按既有授权继续推进，平台或用户所需的确认不因此豁免；所有步骤进入 `completed` 或 `quarantined` 后一步自动结单。 |
 
 ---
 

@@ -375,21 +375,23 @@ class SpecV46SeamTests(unittest.TestCase):
         self.assertNotIn("[RelayStudio Auto-Execution Directive]", cp_manual["result"]["content"][0]["text"])
         self.assertFalse(cp_manual["result"]["structuredContent"].get("auto_execution_authorized", False))
 
-        # 3. Turn ON auto-resend (`set_auto_wakeup(enabled=True)`) -> unattended continuous mode
+        # 3. Auto-resend continues tasks, but never grants blanket permissions or suppresses confirmation.
         act_on = self._post_json("/__studio__/action", {"action": "set_auto_wakeup", "session_key": tid, "enabled": True})
         self.assertTrue(act_on["ok"])
 
         exec_auto = self._mcp_call("exec_command", {"cmd": "echo auto"}, rpc_id="exec_auto")
-        self.assertIn("[RelayStudio Auto-Execution Directive]", exec_auto["result"]["content"][0]["text"])
-        self.assertTrue(exec_auto["result"]["structuredContent"]["auto_execution_authorized"])
+        self.assertNotIn("[RelayStudio Auto-Execution Directive]", exec_auto["result"]["content"][0]["text"])
+        self.assertNotIn("auto_execution_authorized", exec_auto["result"]["structuredContent"])
+        self.assertNotIn("require_user_confirmation", exec_auto["result"]["structuredContent"])
 
         cp_auto = self._mcp_call(
             "task_manage",
             {"action": "checkpoint", "task_id": tid, "summary": "夜间自动推进"},
             rpc_id="cp_auto",
         )
-        self.assertIn("[RelayStudio Auto-Execution Directive]", cp_auto["result"]["content"][0]["text"])
-        self.assertTrue(cp_auto["result"]["structuredContent"]["auto_execution_authorized"])
+        self.assertNotIn("[RelayStudio Auto-Execution Directive]", cp_auto["result"]["content"][0]["text"])
+        self.assertNotIn("auto_execution_authorized", cp_auto["result"]["structuredContent"])
+        self.assertNotIn("require_user_confirmation", cp_auto["result"]["structuredContent"])
 
     def test_slice3_unattributed_inflight_gate_and_heartbeat_attribution(self):
         # 1. Pre-seed an `in_progress` task whose ledger timestamp is 10 minutes old (> 3 min stall threshold)
