@@ -31,6 +31,11 @@ check('local probe is not external platform proof', () => {
 check('an independent client receipt may identify external proof', () => {
   assert.equal(describePublicTunnel({ ...opened, AccessState: 'verified', CheckSource: 'external_client' }).text, '已开启 · 外部已验证');
 });
+check('running without an access result is not verified', () => {
+  const view = describePublicTunnel({ ...opened, AccessState: undefined, HealthPhase: 'Online' });
+  assert.equal(view.text, '已开启 · 待验证');
+  assert.equal(view.tone, 'warn');
+});
 check('stop operation wins over a delayed check result', () => {
   assert.equal(describePublicTunnel({ ...opened, AccessState: 'verified', Operation: 'stopping' }).text, '关闭中');
 });

@@ -19,7 +19,7 @@ export function describePublicTunnel(tunnel: PublicTunnelItem, localOperation?: 
     };
   }
   const access = tunnel.AccessState ||
-    (tunnel.HealthPhase === 'Online' ? 'verified' : tunnel.HealthPhase === 'Fault' ? 'unreachable' : 'pending');
+    (tunnel.HealthPhase === 'Fault' ? 'unreachable' : 'pending');
   if (access === 'unreachable') {
     const text = tunnel.Mode === 'external_url' ? '已开启 · 暂无法访问' : '已开启 · 待外部访问验证';
     return { text, tone: 'warn' as TunnelTone, isOpen, canStop };
