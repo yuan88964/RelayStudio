@@ -57,7 +57,7 @@ def authoring(paths, version):
     def node(parent, name, **attrs):
         return ET.SubElement(parent, '{' + NAMESPACE + '}' + name, {k: str(v) for k, v in attrs.items()})
     root = ET.Element('{' + NAMESPACE + '}Wix')
-    product = node(root, 'Product', Id='*', Name='RelayStudio', Language='1033', Version=version,
+    product = node(root, 'Product', Id='*', Name='RelayStudio', Language='2052', Codepage='936', Version=version,
                    Manufacturer='RelayStudio', UpgradeCode=UPGRADE_CODE)
     node(product, 'Package', InstallerVersion='500', Compressed='yes', InstallScope='perUser',
          InstallPrivileges='limited', Platform='x64', Description='RelayStudio current-user installation')
@@ -66,7 +66,7 @@ def authoring(paths, version):
     node(product, 'MediaTemplate', EmbedCab='yes')
     node(product, 'Property', Id='ARPNOMODIFY', Value='1')
     node(product, 'Property', Id='INSTALLLEVEL', Value='1')
-    node(product, 'Property', Id='ARPHELPLINK', Value='https://developer.microsoft.com/microsoft-edge/webview2/')
+    node(product, 'Property', Id='ARPHELPLINK', Value='https://github.com/yuan88964/RelayStudio')
     for hive, prop in [('HKCU', 'WEBVIEW2_USER'), ('HKLM', 'WEBVIEW2_MACHINE')]:
         p = node(product, 'Property', Id=prop)
         node(p, 'RegistrySearch', Id=prop + '_SEARCH', Root=hive,
@@ -142,7 +142,7 @@ def compile_msi(paths, version, wix_bin, output, scratch):
     # ICE runs MSI validation custom actions. This build is strictly offline:
     # link only, then inspect tables; full ICE/installation belongs on a test VM.
     subprocess.run([str(wix_bin / 'light.exe'), '-nologo', '-ext', str(wix_bin / 'WixUIExtension.dll'),
-                    '-sval', str(scratch / 'installer.wixobj'),
+                    '-cultures:zh-cn', '-sval', str(scratch / 'installer.wixobj'),
                     '-out', str(output)], cwd=scratch, check=True)
 
 

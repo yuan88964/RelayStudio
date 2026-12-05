@@ -31,7 +31,8 @@ def prove(wix_archive):
             files = {'RelayStudio.exe': b'INERT FIXTURE - NOT AN EXECUTABLE',
                      'LICENSE': b'Inert fixture, not a product license.',
                      'browser-bridge/manifest.json': b'{"manifest_version":3}',
-                     'ui/index.html': b'<title>Inert fixture</title>'}
+                     'ui/index.html': b'<title>Inert fixture</title>',
+                     '\u8fde\u63a5\u7ba1\u7406.ps1': b'# inert fixture'}
             for name, data in files.items():
                 path = scratch / 'payload' / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,7 +60,8 @@ def prove(wix_archive):
             assert dirs['UserPrograms']['Directory_Parent'] == 'LocalAppDataFolder'
             assert 'data' not in {row['DefaultDir'] for row in tables['Directory']}
             assert 'workspace' not in {row['DefaultDir'] for row in tables['Directory']}
-            assert len(tables['File']) == 4
+            assert len(tables['File']) == 5
+            assert any(row['FileName'].split('|')[-1] == '\u8fde\u63a5\u7ba1\u7406.ps1' for row in tables['File'])
             assert all(row['Root'] == '1' for row in tables['Registry'])
             assert all(row['Key'] == r'Software\RelayStudio\Installer' for row in tables['Registry'])
             assert any(row['Action'] == 'RemoveExistingProducts' for row in tables['InstallExecuteSequence'])
@@ -67,7 +69,7 @@ def prove(wix_archive):
             assert any('WEBVIEW2_USER' in row['Condition'] for row in tables['LaunchCondition'])
             assert all(row['Action'] not in {'LaunchApplication', 'StartServices', 'StopServices'}
                        for row in tables['CustomAction'])
-            assertions += 20
+            assertions += 21
             reports.append(report)
         props = [{row['Property']: row['Value'] for row in report['tables']['Property']} for report in reports]
         assert props[0]['ProductCode'] != props[1]['ProductCode']

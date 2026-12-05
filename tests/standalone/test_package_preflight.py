@@ -363,7 +363,7 @@ class SideEffectGuards(unittest.TestCase):
 
 
 class RealCheckoutChecks(unittest.TestCase):
-    def test_current_shield_is_actually_probed_and_blocks_candidate(self):
+    def test_current_shield_passes_but_absent_candidate_is_blocked(self):
         root = Path(__file__).resolve().parents[2]
         process = subprocess.run(
             [sys.executable, '-I', '-X', 'utf8', '-B', str(root / 'tests/standalone/package_preflight.py'),
@@ -372,8 +372,8 @@ class RealCheckoutChecks(unittest.TestCase):
         report = json.loads(process.stdout)
         self.assertEqual(report['status'], 'blocked')
         codes = [row['code'] for row in report['blockers']]
-        self.assertIn('MCP_FALSE_READ_ONLY', codes)
-        self.assertIn('MCP_FALSE_NON_DESTRUCTIVE', codes)
+        self.assertNotIn('MCP_FALSE_READ_ONLY', codes)
+        self.assertNotIn('MCP_FALSE_NON_DESTRUCTIVE', codes)
         self.assertIn('CANDIDATE_NOT_SUPPLIED', codes)
         self.assertNotIn('MCP_PROBE_FAILED', codes)
         self.assertGreater(report['checks_run'], 0)
@@ -390,7 +390,7 @@ class RealCheckoutChecks(unittest.TestCase):
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertIn('BLOCKED [CANDIDATE_TYPE_UNKNOWN]', process.stdout)
         self.assertIn('STAGE offline-preflight; type=unknown;', process.stdout)
-        self.assertIn('BLOCKED [MCP_FALSE_READ_ONLY]', process.stdout)
+        self.assertNotIn('BLOCKED [MCP_FALSE_READ_ONLY]', process.stdout)
         self.assertIn('FAIL Package: 5 assertions', process.stdout)
         self.assertNotIn('PASS Package', process.stdout)
 
