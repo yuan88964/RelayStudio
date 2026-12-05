@@ -33,3 +33,6 @@ __pycache__/
 *.dll
 *.pdb
 !RelayStudio.ico
+
+# Restored from the verified WebView2 SDK archive, including its notices.
+/bin/webview2/

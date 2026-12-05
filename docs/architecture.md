@@ -36,17 +36,18 @@
 
 ---
 
-## 四、本地扩展与软路由配置（`data/settings.json`）
+## 四、本地扩展与安装版用户设置
 
-仓库跟踪文件不包含任何个人硬编码路径。用户可在 Git 忽略的 `data/settings.json` 中按需声明以下字段，在版本升级或切换分支时持久生效：
+本分支默认把 settings.json 放在当前用户的 %LOCALAPPDATA%\RelayStudio 中。程序资源来自安装目录；内核状态和任务位于用户数据目录的 engine-data 中。显式指定 --data-root 时，配置与内核状态一起使用该数据根。覆盖升级不应移动或覆盖用户选择的项目。
 
 | 字段名称 | 类型 | 未配置时的默认行为 | 用途与示例 |
 | :--- | :--- | :--- | :--- |
 | `theme_mode` | `string` | `"system"`（跟随系统） | 持久化三态外观主题：`"system"`、`"light"` 或 `"dark"`（可通过界面 `☀/🌙`、`Ctrl+Shift+D` 或配置面板直接切换） |
 | `default_browser_profile` | `string` | `"Desktop:ChatGPT"` | 新建任务未显式指定宿主时的默认目标（如 `"Chrome:Profile 1"`） |
 | `preferred_browser_profiles` | `string[]` | 按名称字典序排列 | 宿主下拉菜单中优先置顶显示的 Profile 列表 |
+| `workspace_directory` | `string` | 未选定项目；需要默认工作目录时使用用户数据目录中的 workspace | 当前用户明确选择的项目。目录失效时可在设置中重新选择，不改变额外识别根的含义。 |
 | `workspace_roots` | `string[]` | 从工具调用路径自动推导 | 额外工作区根目录列表（如 `["D:\\Projects"]`），用于关联代码仓最近 Git 提交记录 |
 | `skills_junction_target` | `string` | 使用发行包中的 `engine-data/skills`；允许没有已安装技能 | 已选的外部技能目录，保留既有配置字段名。宿主将路径传给核心，不在启动阶段创建目录链接。访问技能时才检查目录；显式指定的目录缺失时不会创建它，也不会改用内置技能。 |
 | `agents_md_target` | `string` | 自动同步内置 [`builtin-skills/AGENTS.md`](../builtin-skills/AGENTS.md) | 外部全局规则路径；配置后自动链接至 `engine-data\AGENTS.md`，在会话开局获取工作区上下文时自动注入 |
-| `python_path` | `string` | 自动探测 `PATH` 与标准安装目录 | 自定义 Python 3.11+ 解释器绝对路径（如 `"D:\\Python311\\python.exe"`） |
+| `python_path` | `string` | 使用安装目录的 `bin/python/python.exe`，不扫描开发机 PATH | 可显式指定其他可用解释器。若随包运行时缺失，不把开发机 PATH 中的 Python 当作发行包已经可用。 |
 | `extra_bin_dirs` | `string[]` | 自动探测 `PATH` 与 `%APPDATA%\npm` | 额外可执行文件目录，用于定位 `codex-acp.cmd` 与 `claude-agent-acp.cmd` 等全局命令 |

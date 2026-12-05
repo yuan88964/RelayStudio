@@ -84,6 +84,9 @@ RelayStudio 将**会话窗口视为随时可替换的临时执行器，将本地
 
 ## 快速开始（Quickstart）
 
+> **分支说明：** 以下下载链接和系统 Python 要求描述的是已公开的 v1.4.0 便携版，不是本分支的新版安装程序。Windows 独立安装版正在开发，本分支尚无通过干净 Windows 验收的安装包。新布局见[安装版用户设置](docs/architecture.md)。
+
+
 ### 1. 环境要求与发行包准备
 
 - **操作系统**：Windows 10 / 11 x64（内置 Windows PowerShell 5.1 与 .NET Framework 4.8）。
