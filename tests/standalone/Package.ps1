@@ -8,11 +8,12 @@ $raw = & python @arguments
 $checkerExit = $LASTEXITCODE
 Assert-Standalone ($checkerExit -in @(0, 1)) 'Offline package checker could not execute.'
 $report = ($raw -join "`n") | ConvertFrom-Json
-Assert-Standalone ($report.schema -eq 1) 'Unsupported package preflight report.'
+Assert-Standalone ($report.schema -eq 2) 'Unsupported package preflight report.'
 Assert-Standalone ($report.checks_run -gt 0) 'Package preflight executed no checks.'
-Assert-Standalone ($report.scope -eq 'offline-source-preflight-not-package-acceptance') 'Unexpected checker scope.'
+Assert-Standalone ($report.stage -eq 'offline-preflight') 'Unexpected checker stage.'
+Write-Host ('STAGE {0}; type={1}; status={2}; NOT Windows installer acceptance.' -f $report.stage, $report.artifact_type, $report.status)
 $reasons = @($report.blockers)
 foreach ($reason in $reasons) {
     Write-Host ('BLOCKED [{0}] {1}' -f $reason.code, $reason.detail)
 }
-Assert-Standalone ($checkerExit -eq 0 -and $report.candidate_verified -eq $true -and $reasons.Count -eq 0) ('Candidate package NOT verified; {0} blocker(s). Passing checker unit tests does not mean a candidate passed.' -f $reasons.Count)
+Assert-Standalone ($checkerExit -eq 0 -and $report.status -eq 'passed' -and $reasons.Count -eq 0) ('Offline preflight NOT passed; {0} blocker(s). This is not Installed acceptance.' -f $reasons.Count)

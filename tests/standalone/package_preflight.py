@@ -1,7 +1,7 @@
-"""Offline, read-only source preflight. Never builds or launches a candidate.
+"""Layered offline preflight, not Windows installation acceptance.
 
-Passing unit tests establishes checker behavior only. Candidate verification is
-deliberately blocked until dependency, package and clean-Windows checks exist.
+ZIP payload inventory checks may pass independently of checkout inputs and the
+real tools/list probe. No candidate code or original source archive is executed.
 """
 from __future__ import annotations
 
@@ -12,23 +12,8 @@ import os
 from pathlib import Path
 import sys
 
-
-REQUIRED_INPUTS = (
-    'RelayStudio.exe', 'RelayStudio.ico', 'HostBridge.ps1',
-    'Launch-ConnectionManager.ps1', '连接管理.ps1', 'ConnectionManager.psm1',
-    'PublicTunnelReliability.ps1', 'RelayCompat.ps1', 'McpReadOnlyShield.py',
-    'RelayAuthorization.py', 'RelayAuthorizationHTTP.py', 'RelayToolPolicy.py',
-    'RelayCdp.py', 'LICENSE', 'ui/index.html',
-    'bin/relaystudio-core.exe', 'bin/tunnel-client.exe', 'bin/cloudflared.exe',
-    'bin/webview2/Microsoft.Web.WebView2.Core.dll',
-    'bin/webview2/Microsoft.Web.WebView2.WinForms.dll',
-    'bin/webview2/WebView2Loader.dll',
-    'browser-bridge/manifest.json', 'browser-bridge/background.js',
-    'browser-bridge/bridge-page-hook.js', 'browser-bridge/bridge-content.js',
-    'browser-bridge/icon-32.png', 'browser-bridge/icon-48.png',
-    'browser-bridge/icon-128.png', 'ui-src/package-lock.json',
-    'native/optional-skills.patch', 'scripts/build-native-core.py',
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from package_inventory import REQUIRED_INPUTS, inspect_candidate, layer
 
 
 def blocker(code, detail):
@@ -83,35 +68,6 @@ def check_required_inputs(root):
     return issues
 
 
-def unimplemented_checks():
-    return [
-        blocker('DEPENDENCY_PROVENANCE_UNIMPLEMENTED',
-            'No implemented verifier binds shipped Python runtime, tunnel-client, cloudflared, '
-            'WebView2 and native core to pinned upstream versions, source/build receipts, '
-            'SHA-256 values and redistribution licenses. Source baseline is not binary provenance.'),
-        blocker('PACKAGE_INVENTORY_UNIMPLEMENTED',
-            'No complete candidate inventory verifier exists for runtime modules, generated UI assets, '
-            'extension resources and bundled dependencies; required-input existence is only a lower bound.'),
-        blocker('INSTALLER_INSPECTION_UNIMPLEMENTED',
-            'No implemented offline installer-content/manifest/checksum verifier; an existing .exe '
-            'or portable ZIP is not evidence of the required per-user installer.'),
-        blocker('CLEAN_WINDOWS_ACCEPTANCE_UNVERIFIED',
-            'Disposable Windows install, formal WebView2 UI, restart, upgrade and uninstall evidence '
-            'is not verified by this source preflight. This checker never runs an installer.'),
-    ]
-
-
-def check_installer(installer):
-    issues = [row for row in unimplemented_checks() if row['code'] == 'INSTALLER_INSPECTION_UNIMPLEMENTED']
-    if not installer:
-        issues.append(blocker('INSTALLER_NOT_SUPPLIED', 'No candidate installer was supplied.'))
-    elif not Path(installer).is_absolute():
-        issues.append(blocker('INSTALLER_PATH_NOT_ABSOLUTE', 'Candidate path must be absolute.'))
-    elif not Path(installer).is_file():
-        issues.append(blocker('INSTALLER_MISSING', 'Supplied candidate installer does not exist.'))
-    return issues
-
-
 def deny_side_effects(event, args):
     # Python audit events cover the imported implementation too, rather than
     # trusting that future module initialization remains harmless.
@@ -152,14 +108,20 @@ def main():
     parser.add_argument('--installer', default='')
     args = parser.parse_args()
     root = args.repo_root.resolve()
-    issues = check_required_inputs(root)
-    issues.extend(row for row in unimplemented_checks() if row['code'] != 'INSTALLER_INSPECTION_UNIMPLEMENTED')
-    issues.extend(check_installer(args.installer))
-    issues.extend(probe_checkout(root))
-    print(json.dumps({'schema': 1, 'scope': 'offline-source-preflight-not-package-acceptance',
-                      'candidate_verified': False, 'checks_run': len(REQUIRED_INPUTS) + 6,
-                      'blockers': issues}, ensure_ascii=True))
-    return 1
+    artifact_type, layers = inspect_candidate(args.installer)
+    layers['checkout_inputs'] = layer(check_required_inputs(root), len(REQUIRED_INPUTS))
+    layers['annotation_safety'] = layer(probe_checkout(root), 1)
+    issues = [item for result in layers.values() for item in result['blockers']]
+    status = ('passed' if not issues else 'inspection-not-supported'
+              if any(result['status'] == 'inspection-not-supported' for result in layers.values()) else 'blocked')
+    print(json.dumps({'schema': 2, 'stage': 'offline-preflight', 'status': status,
+                      'artifact_type': artifact_type, 'layers': layers,
+                      'checks_run': sum(result['checks_run'] for result in layers.values()),
+                      'blockers': issues,
+                      'limits': ['ZIP payload success is not Windows installer acceptance.',
+                                 'Source URLs are recorded and locally hashed originals are checked; origin authenticity is not verified online.',
+                                 'Install, startup, upgrade and uninstall belong to Installed, not this stage.']}, ensure_ascii=True))
+    return 0 if status == 'passed' else 1
 
 
 if __name__ == '__main__':
