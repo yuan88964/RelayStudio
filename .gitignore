@@ -36,3 +36,4 @@ __pycache__/
 
 # Restored from the verified WebView2 SDK archive, including its notices.
 /bin/webview2/
+/bin/python/
