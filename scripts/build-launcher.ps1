@@ -35,51 +35,11 @@ $webviewDir = Join-Path $repoRoot 'bin\webview2'
 $wvCoreDll = Join-Path $webviewDir 'Microsoft.Web.WebView2.Core.dll'
 $wvWinFormsDll = Join-Path $webviewDir 'Microsoft.Web.WebView2.WinForms.dll'
 
-$cscPath = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$cscPath = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $cscPath)) {
     throw "未找到 .NET Framework 4.x C# 编译器: $cscPath"
 }
-if (-not (Test-Path -LiteralPath $wvCoreDll) -or -not (Test-Path -LiteralPath $wvWinFormsDll)) {
-    Write-Host "未检测到本地 WebView2 程序集，正在从 NuGet 自动下载 Microsoft.Web.WebView2..."
-    [IO.Directory]::CreateDirectory($webviewDir) | Out-Null
-    $tempZip = Join-Path ([IO.Path]::GetTempPath()) ('webview2-nuget-' + [Guid]::NewGuid().ToString('N') + '.zip')
-    try {
-        try {
-            $curProto = [Net.ServicePointManager]::SecurityProtocol
-            if ([int]$curProto -ne 0) {
-                [Net.ServicePointManager]::SecurityProtocol = $curProto -bor [Net.SecurityProtocolType]::Tls12
-            }
-        } catch { }
-        Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2' -OutFile $tempZip -UseBasicParsing
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $zip = [IO.Compression.ZipFile]::OpenRead($tempZip)
-        try {
-            $wantedMap = @{
-                'lib/net462/Microsoft.Web.WebView2.Core.dll'     = (Join-Path $webviewDir 'Microsoft.Web.WebView2.Core.dll')
-                'lib/net462/Microsoft.Web.WebView2.WinForms.dll' = (Join-Path $webviewDir 'Microsoft.Web.WebView2.WinForms.dll')
-                'lib/net462/Microsoft.Web.WebView2.Wpf.dll'      = (Join-Path $webviewDir 'Microsoft.Web.WebView2.Wpf.dll')
-                'runtimes/win-x64/native/WebView2Loader.dll'     = (Join-Path $webviewDir 'WebView2Loader.dll')
-            }
-            foreach ($entry in $zip.Entries) {
-                $normEntry = ($entry.FullName -replace '\\', '/')
-                foreach ($wantedKey in $wantedMap.Keys) {
-                    if ([string]::Equals($normEntry, $wantedKey, [StringComparison]::OrdinalIgnoreCase)) {
-                        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $wantedMap[$wantedKey], $true)
-                    }
-                }
-            }
-        } finally {
-            $zip.Dispose()
-        }
-    } finally {
-        if (Test-Path -LiteralPath $tempZip) {
-            Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
-        }
-    }
-    if (-not (Test-Path -LiteralPath $wvCoreDll) -or -not (Test-Path -LiteralPath $wvWinFormsDll)) {
-        throw "未找到 WebView2 程序集: $webviewDir"
-    }
-}
+& (Join-Path $PSScriptRoot 'prepare-webview-sdk.ps1') -Destination $webviewDir
 
 $smaAssembly = [System.Management.Automation.PowerShell].Assembly.Location
 
