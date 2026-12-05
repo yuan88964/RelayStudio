@@ -22,7 +22,7 @@
   <img src="docs/assets/workspace-dark-split.png" width="100%" alt="RelayStudio 深色双分栏并发监控工作台" />
 </p>
 
-**RelayStudio** 是运行在 Windows 本地的智能体任务接力与会话守护工作台。它将本机仅监听回环地址的 **`:8766` 免弹窗 MCP 网关（内置 OAuth 2.1 自动授权与 Cloudflare / Tailscale Funnel 双隧道支持）**、**单步自动结单账本（`tsk_*.json`）**、**多平台双宿主桥接层（ChatGPT 桌面端 CDP + 支持 ChatGPT / Gemini / Claude 的浏览器 MV3 扩展）** 以及 **16 个内置工程与图解深模块技能包（`builtin-skills/`）** 整合在同一套多栏工作区中，用来解决云端思考模型（如 `ChatGPT Thinking / Pro`、`Gemini 2.5 Pro`、`Claude Opus / Sonnet`）在跨数小时开发任务中面临的权限弹窗中断、回合停顿、单窗口上下文衰减与局部死循环问题。
+**RelayStudio** 是运行在 Windows 本地的智能体任务接力与会话守护工作台。它将本机仅监听回环地址的 **`:8766` MCP 网关（保留既有连接授权，支持 Cloudflare 与 Tailscale Funnel 隧道）**、**单步自动结单账本（`tsk_*.json`）**、**多平台双宿主桥接层（ChatGPT 桌面端 CDP + 支持 ChatGPT / Gemini / Claude 的浏览器 MV3 扩展）** 以及 **16 个内置工程与图解深模块技能包（`builtin-skills/`）** 整合在同一套多栏工作区中，用来解决云端思考模型（如 `ChatGPT Thinking / Pro`、`Gemini 2.5 Pro`、`Claude Opus / Sonnet`）在跨数小时开发任务中面临的回合停顿、单窗口上下文衰减与局部死循环问题。
 
 ---
 
@@ -84,7 +84,7 @@ RelayStudio 将**会话窗口视为随时可替换的临时执行器，将本地
 
 ## 快速开始（Quickstart）
 
-> **分支说明：** 以下下载链接和系统 Python 要求描述的是已公开的 v1.4.0 便携版，不是本分支的新版安装程序。Windows 独立安装版正在开发，本分支尚无通过干净 Windows 验收的安装包。新布局见[安装版用户设置](docs/architecture.md)。
+> **分支说明：** 以下下载链接和系统 Python 要求描述的是已公开的 v1.4.0 便携版，不是本分支的新版安装程序。本分支已构建 1.5.0 的 Windows x64 安装候选，尚未通过干净 Windows 验收，也没有作为正式版发布。安装包自带 Python、核心与扩展，不要求用户安装开发环境。首次安装与配置见[独立安装版说明](docs/windows-installer.md)。
 
 
 ### 1. 环境要求与发行包准备

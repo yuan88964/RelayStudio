@@ -24,6 +24,7 @@ CheckedMsi $inputMsi $machinePlan.candidate_sha256
 $phase=Read-Host 'On a new guest snapshot enter Fresh or Upgrade'
 Assert-Standalone ($phase -cin @('Fresh','Upgrade')) 'Choose a valid test phase.'
 $root=Join-Path $env:LOCALAPPDATA 'Programs\RelayStudio'
+Assert-Standalone ($root -match '[\u3400-\u9fff]' -and $root.Contains(' ')) 'Prepare a clean guest standard account with a CJK character and space in its actual profile directory.'
 $data=Join-Path $env:LOCALAPPDATA 'RelayStudio'
 Assert-Standalone (-not (Test-Path -LiteralPath $root) -and -not (Test-Path -LiteralPath $data)) 'The install directory or user profile already exists; revert snapshot.'
 $run=[Guid]::NewGuid().ToString('N')
@@ -73,12 +74,17 @@ if($phase -ceq 'Upgrade'){
 } else {Install-GuestMsi $inputMsi 'fresh'}
 Open-GuestApp
 Write-Host "Select this project: $project"
+Write-Host "Capture the first-start screenshot: $(Join-Path $evidence 'first-start.png')"
 Confirm-Gui 'Save Gemini only, without configuring ChatGPT or Claude. Confirm it reports saved, not platform verified.'
 Verify-Workspace
+Close-GuestApp
+Open-GuestApp
+Verify-Workspace
+Confirm-Gui 'After reopening, verify only the saved Gemini selection is present. No ChatGPT credentials, Claude selection or external skills are required.'
 $extensionPath=Join-Path $root 'browser-bridge'
 Assert-Standalone (Test-Path -LiteralPath (Join-Path $extensionPath 'manifest.json')) 'Extension payload is missing.'
 Confirm-Gui 'Load the extension from the displayed folder in a new browser profile using developer mode. Do not sign into a real platform.'
-Confirm-Gui 'Save dummy ChatGPT configuration and a separate Claude selection. Verify no automatic platform-verified indicator. Capture a redacted first-start screenshot now.'
+Confirm-Gui 'Save dummy ChatGPT configuration and a separate Claude selection. Verify no automatic platform-verified indicator. Do not include secret values in screenshots.'
 Close-GuestApp
 if($phase -ceq 'Upgrade'){ Install-GuestMsi $inputMsi 'upgrade' }
 Open-GuestApp
