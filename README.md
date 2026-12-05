@@ -4,13 +4,15 @@
 
 **面向 ChatGPT · Gemini · Claude 桌面端与网页端的本地长程开发接力工作台**
 
-[![Release](https://img.shields.io/badge/Release-v1.5.0--rc.1%20MSI-2563EB?style=flat-square)](https://github.com/yuan88964/RelayStudio/releases/tag/v1.5.0-rc.1)
+[![Release](https://img.shields.io/badge/Release-v1.5.0%20MSI-2563EB?style=flat-square)](https://github.com/yuan88964/RelayStudio/releases/tag/v1.5.0)
 [![Platform](https://img.shields.io/badge/Target-Windows%20x64-0078D6?style=flat-square)](#快速开始quickstart)
 [![Architecture](https://img.shields.io/badge/Engine-Loopback%20MCP%20%2B%20OAuth2.1%20%2B%20MV3-16A34A?style=flat-square)](docs/architecture.md)
 [![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0F172A?style=flat-square)](https://linux.do/)
 
 [设计背景](#设计背景与核心机制) · [长程工作流](#规格驱动的长程开发工作流) · [双宿主接入](#双宿主工作模式) · [快速开始](#快速开始quickstart) · [从源码构建](#从源码构建build-from-source) · [工程指南](docs/long-horizon-workflow.md) · [系统架构](docs/architecture.md) · [友链](#友链与致谢)
+
+**[下载 Windows x64 安装包](https://github.com/yuan88964/RelayStudio/releases/download/v1.5.0/RelayStudio-1.5.0-windows-x64.msi)** · [发行说明与校验文件](https://github.com/yuan88964/RelayStudio/releases/tag/v1.5.0)
 
 </div>
 
@@ -84,9 +86,9 @@ RelayStudio 将**会话窗口视为随时可替换的临时执行器，将本地
 
 ## 快速开始（Quickstart）
 
-> **Windows x64 安装包：** [下载 RelayStudio 1.5.0 MSI](https://github.com/yuan88964/RelayStudio/releases/download/v1.5.0-rc.1/RelayStudio-1.5.0-windows-x64.msi)，或在[发行页](https://github.com/yuan88964/RelayStudio/releases/tag/v1.5.0-rc.1)取得 SHA-256 校验文件。普通用户不需要下载源码或安装 Python、Node、Go。首次安装与配置见[独立安装版说明](docs/windows-installer.md)。
+> **Windows x64 正式版：** [下载 RelayStudio 1.5.0 MSI](https://github.com/yuan88964/RelayStudio/releases/download/v1.5.0/RelayStudio-1.5.0-windows-x64.msi)，或在[发行页](https://github.com/yuan88964/RelayStudio/releases/tag/v1.5.0)取得 SHA-256 校验文件。普通用户不需要下载源码或安装 Python、Node、Go。首次安装与配置见[独立安装版说明](docs/windows-installer.md)。
 >
-> **验证状态：** 这是公开预发布版。已离线核对安装包内容；尚未在干净 Windows 桌面实测安装、升级、卸载或三个平台分别保存配置后重开。真实平台端到端连接不在本次验证范围内。
+> **验证状态：** 已离线核对安装包内容；尚未在干净 Windows 桌面实测安装、升级、卸载或三个平台分别保存配置后重开。真实平台端到端连接不在本次验证范围内。
 
 
 ### 1. 旧版 v1.4.0 便携包的环境要求（不适用于新版 MSI）
