@@ -2184,9 +2184,154 @@ dialog.studio-dialog[open] {
   word-break: break-all;
 }
 
-.gemini-entry-row { display: flex; gap: .5rem; align-items: center; padding: .2rem .65rem; }
-.gemini-entry-row input { flex: 1; min-width: 0; font: inherit; font-size: .8rem; }
-.gemini-entry-row button { flex: none; font-size: .78rem; }
+/* Collapsible Gemini Optional Entry Disclosure (`viewport-aware-dropdowns`: button[aria-expanded] + div) */
+.composer-entry-anchor {
+  position: relative;
+  display: inline-flex;
+  min-inline-size: 0;
+}
+
+.composer-entry-trigger {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-subtle);
+  font-size: 11.5px;
+  font-weight: 500;
+  max-width: 148px;
+  min-inline-size: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.composer-entry-trigger:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.composer-entry-trigger.has-value {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.composer-entry-panel {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  width: min(320px, calc(100vw - 40px));
+  z-index: 82;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: translate 0.16s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.16s ease;
+}
+
+@starting-style {
+  .composer-entry-panel {
+    translate: 0 6px;
+    opacity: 0;
+  }
+}
+
+.composer-entry-panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.composer-entry-panel-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.composer-entry-panel-hint {
+  font-size: 11px;
+  color: var(--text-subtle);
+}
+
+.composer-entry-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  user-select: text;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.composer-entry-input::placeholder {
+  color: var(--text-faint);
+}
+
+.composer-entry-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-bg);
+}
+
+.composer-entry-panel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.composer-entry-clear-btn,
+.composer-entry-save-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.composer-entry-clear-btn {
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.composer-entry-clear-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.composer-entry-clear-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.composer-entry-save-btn {
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.composer-entry-save-btn:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
 .web-reply-card { text-align: left; }
 .web-reply-card small { display: block; margin-top: .3rem; color: var(--text-secondary); }
 .web-reply-card p { margin: .65rem 0 0; color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -2198,6 +2343,7 @@ dialog.studio-dialog[open] {
   .codex-summary-card,
   .workspace-pane-slot.split-enter,
   .composer-model-panel,
+  .composer-entry-panel,
   .composer-send-cta,
   .mini-progress-fill {
     transition: none !important;

@@ -72,6 +72,18 @@ function geminiPrefix(value: string): string | null {
   const match = path.match(/^(\/(?:u\/\d+\/(?:app|gem\/[\w-]+)|gem\/[\w-]+))(?:[/?#]|$)/);
   return match ? 'https://gemini.google.com' + match[1] : null;
 }
+
+function formatGeminiEntryBadge(prefix: string): string {
+  const norm = geminiPrefix(prefix);
+  if (!norm) return '入口';
+  const path = norm.replace(/^https:\/\/gemini\.google\.com/, '');
+  const uGem = path.match(/^\/u\/(\d+)\/gem\/[\w-]+$/);
+  if (uGem) return `入口 · /u/${uGem[1]} Gem`;
+  const uApp = path.match(/^\/u\/(\d+)\/app$/);
+  if (uApp) return `入口 · /u/${uApp[1]}`;
+  if (/^\/gem\/[\w-]+$/.test(path)) return '入口 · Gem';
+  return '入口 · 自定义';
+}
 const optimisticLocks = new Map<string, OptimisticLockEntry>();
 const configCommitChains = new Map<string, Promise<void>>();
 
@@ -197,6 +209,8 @@ export function TaskComposer({
   const [, setTick] = useState(0);
   const [sending, setSending] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [entryMenuOpen, setEntryMenuOpen] = useState(false);
+  const [entryDraft, setEntryDraft] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<PlatformId, boolean>>({
     chatgpt: false,
     gemini: false,
@@ -206,6 +220,8 @@ export function TaskComposer({
 
   const unlockTimerRef = useRef<number | null>(null);
   const modelAnchorRef = useRef<HTMLDivElement>(null);
+  const entryAnchorRef = useRef<HTMLDivElement>(null);
+  const entryInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     return () => {
@@ -236,6 +252,28 @@ export function TaskComposer({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [modelMenuOpen]);
+
+  // Close Gemini entry disclosure on outside pointerdown or Escape (`viewport-aware-dropdowns`)
+  useEffect(() => {
+    if (!entryMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const anchor = entryAnchorRef.current;
+      if (anchor && !anchor.contains(e.target as Node)) {
+        setEntryMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setEntryMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [entryMenuOpen]);
 
   const arCfg = snapshot?.web_bridge?.auto_resend_config;
   const launchpadBinding = snapshot?.web_bridge?.session_bindings?.['__new_task__'];
@@ -342,6 +380,19 @@ export function TaskComposer({
   useEffect(() => {
     onTargetSelectionChange?.(cfg.provider, cfg.carrier, cfg.projectPrefix);
   }, [cfg.provider, cfg.carrier, cfg.projectPrefix, onTargetSelectionChange]);
+
+  useEffect(() => {
+    setEntryMenuOpen(false);
+  }, [effectiveBindingKey, cfg.provider]);
+
+  useEffect(() => {
+    if (!entryMenuOpen) return;
+    setEntryDraft(cfg.projectPrefix);
+    requestAnimationFrame(() => {
+      entryInputRef.current?.focus();
+      entryInputRef.current?.select();
+    });
+  }, [entryMenuOpen]);
 
   const commitConfigPatch = (patch: Partial<ComposerConfigState>) => {
     const currentPatch = currentConfigLock(effectiveBindingKey)?.patch;
@@ -806,6 +857,27 @@ export function TaskComposer({
     void executeSend({ deferUntilStopped: true, stopAndRetire: false });
   };
 
+  const handleSaveGeminiEntry = () => {
+    const prefix = geminiPrefix(entryDraft);
+    if (prefix === null) {
+      onToast('请输入 Gemini 账号入口（如 /u/1/app）或 Gem 链接。', 'warning');
+      return;
+    }
+    setEntryDraft(prefix);
+    if (prefix !== cfg.projectPrefix) {
+      commitConfigPatch({ projectPrefix: prefix });
+    }
+    setEntryMenuOpen(false);
+  };
+
+  const handleClearGeminiEntry = () => {
+    setEntryDraft('');
+    if (cfg.projectPrefix) {
+      commitConfigPatch({ projectPrefix: '' });
+    }
+    setEntryMenuOpen(false);
+  };
+
   const currentEffortValue = normalizeChatgptEffort(cfg.reasoningEffort);
   const effortLockedToWeb = cfg.provider === 'gemini' || cfg.provider === 'claude';
 
@@ -837,25 +909,6 @@ export function TaskComposer({
           }}
         />
 
-        {cfg.provider === 'gemini' && (
-          <div className="gemini-entry-row">
-            <input key={effectiveBindingKey + ':' + cfg.projectPrefix}
-              aria-label="Gemini 可选入口" defaultValue={cfg.projectPrefix}
-              placeholder="可选入口：/u/1/app 或 Gem 链接（留空默认 /app）"
-              onKeyDown={e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); e.currentTarget.blur(); } }}
-              onBlur={e => {
-                const prefix = geminiPrefix(e.currentTarget.value);
-                e.currentTarget.value = prefix ?? cfg.projectPrefix;
-                if (prefix === null) onToast('请输入 Gemini 账号入口或 Gem 链接。', 'warning');
-                else if (prefix !== cfg.projectPrefix) commitConfigPatch({ projectPrefix: prefix });
-              }} />
-            <button type="button" onMouseDown={e => e.preventDefault()} onClick={e => {
-              const input = e.currentTarget.previousElementSibling as HTMLInputElement;
-              input.value = '';
-              if (cfg.projectPrefix) commitConfigPatch({ projectPrefix: '' });
-            }}>清空</button>
-          </div>
-        )}
         <div className="composer-middle-row composer-toolbar">
           {isLaunchpad && (
             <div className="segmented-toggle" role="group" aria-label="提示词模式">
@@ -897,7 +950,10 @@ export function TaskComposer({
               style={{ maxWidth: isNarrow ? '168px' : '228px' }}
               aria-expanded={modelMenuOpen}
               title={modelTriggerTooltip}
-              onClick={() => setModelMenuOpen((prev) => !prev)}
+              onClick={() => {
+                setEntryMenuOpen(false);
+                setModelMenuOpen((prev) => !prev);
+              }}
             >
               <span className="truncate-1">{`🤖 ${modelTriggerDisplay}`}</span>
               <span aria-hidden="true" style={{ fontSize: '10px', opacity: 0.75 }}>
@@ -1049,6 +1105,70 @@ export function TaskComposer({
               );
             })}
           </select>
+
+          {cfg.provider === 'gemini' && (
+            <div className="composer-entry-anchor" ref={entryAnchorRef}>
+              <button
+                type="button"
+                className={`composer-entry-trigger ${cfg.projectPrefix ? 'has-value' : ''}`.trim()}
+                aria-expanded={entryMenuOpen}
+                title={
+                  cfg.projectPrefix
+                    ? `当前 Gemini 入口：${cfg.projectPrefix}（点击修改或恢复默认）`
+                    : '可选：指定多账号入口（如 /u/1/app）或 Gem 链接，留空默认 /app'
+                }
+                onClick={() => {
+                  setModelMenuOpen(false);
+                  setEntryMenuOpen((prev) => !prev);
+                }}
+              >
+                <span className="truncate-1">{formatGeminiEntryBadge(cfg.projectPrefix)}</span>
+                <span aria-hidden="true" style={{ fontSize: '10px', opacity: 0.7 }}>
+                  ▾
+                </span>
+              </button>
+
+              {entryMenuOpen && (
+                <div className="composer-entry-panel">
+                  <div className="composer-entry-panel-head">
+                    <span className="composer-entry-panel-title">Gemini 可选入口</span>
+                    <span className="composer-entry-panel-hint">留空默认 /app</span>
+                  </div>
+                  <input
+                    ref={entryInputRef}
+                    className="composer-entry-input"
+                    aria-label="Gemini 可选入口"
+                    value={entryDraft}
+                    placeholder="/u/1/app 或粘贴 Gem 链接"
+                    onInput={(e) => setEntryDraft((e.currentTarget as HTMLInputElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.isComposing) {
+                        e.preventDefault();
+                        handleSaveGeminiEntry();
+                      }
+                    }}
+                  />
+                  <div className="composer-entry-panel-actions">
+                    <button
+                      type="button"
+                      className="composer-entry-clear-btn"
+                      disabled={!entryDraft && !cfg.projectPrefix}
+                      onClick={handleClearGeminiEntry}
+                    >
+                      恢复默认
+                    </button>
+                    <button
+                      type="button"
+                      className="composer-entry-save-btn"
+                      onClick={handleSaveGeminiEntry}
+                    >
+                      确定
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Bottom Row: Left Auto-Resend Guard + Right 4-State Animated Send CTA */}

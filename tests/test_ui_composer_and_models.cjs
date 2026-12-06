@@ -117,12 +117,19 @@ check('describePublicTunnel aligns open+pending and open+unreachable action stat
 });
 
 async function checkSlowConfigCommit() {
-  const calls = [], releases = [], refs = [];
-  let refIndex = 0, now = 0;
+  const calls = [], releases = [], refs = [], states = [];
+  let refIndex = 0, stateIndex = 0, now = 0;
   const noop = () => {};
   const modules = {
-    'preact/hooks': { useState: (initial) => [initial, noop], useEffect: noop,
-      useRef: (initial) => refs[refIndex++] ??= { current: initial } },
+    'preact/hooks': {
+      useState: (initial) => {
+        const idx = stateIndex++;
+        if (!(idx in states)) states[idx] = initial;
+        return [states[idx], (next) => { states[idx] = typeof next === 'function' ? next(states[idx]) : next; }];
+      },
+      useEffect: noop,
+      useRef: (initial) => refs[refIndex++] ??= { current: initial },
+    },
     '../utils/formatters': formatters, './Dialogs': {}, '../services/hostBridge': {},
     '../services/studioHub': { postStudioAction: (_url, _token, payload) => {
       calls.push(payload);
@@ -139,6 +146,7 @@ async function checkSlowConfigCommit() {
   const preset = { provider: 'gemini', project_prefix: '', prompt_mode: 'direct' };
   function render() {
     refIndex = 0;
+    stateIndex = 0;
     const view = sandbox.exports.TaskComposer({ isLaunchpad: true, sessionKey: '__new_task__', draft: '继续',
       infra: { profiles: { EnabledPlatforms: ['gemini'] } }, paneCount: 1,
       snapshot: { web_bridge: { session_bindings: { __new_task__: preset } } },
@@ -150,16 +158,30 @@ async function checkSlowConfigCommit() {
     }
     return [...walk(view)];
   }
-  const entry = view => view.find(n => n.props['aria-label'] === 'Gemini 可选入口').props;
-  const view = render();
-  entry(view).onBlur({ currentTarget: { value: '/u/1/app' } });
+  const entryTrigger = view => view.find(n => typeof n.props.className === 'string' && n.props.className.includes('composer-entry-trigger'));
+  const entryInput = view => view.find(n => n.props['aria-label'] === 'Gemini 可选入口');
+  const saveBtn = view => view.find(n => n.props.className === 'composer-entry-save-btn');
+  function commitEntry(rawValue) {
+    let v = render();
+    if (!entryInput(v)) {
+      entryTrigger(v).props.onClick();
+      v = render();
+    }
+    entryInput(v).props.onInput({ currentTarget: { value: rawValue } });
+    v = render();
+    saveBtn(v).props.onClick();
+  }
+  const initialView = render();
+  assert.equal(entryInput(initialView), undefined, 'entry input stays collapsed by default');
+  commitEntry('/u/1/app');
   const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
   now = 9000;
   const slowView = render();
-  assert.equal(entry(slowView).defaultValue, 'https://gemini.google.com/u/1/app');
+  assert.equal(entryTrigger(slowView).props.className.includes('has-value'), true);
+  assert.equal(entryTrigger(slowView).props.title.includes('https://gemini.google.com/u/1/app'), true);
   slowView.find(n => n.type === 'textarea').props.onKeyDown({ key: 'Enter', preventDefault: noop });
-  entry(slowView).onBlur({ currentTarget: { value: '/u/2/app' } });
+  commitEntry('/u/2/app');
   releases.shift()();
   await flush();
   assert.deepEqual(calls.map(c => c.action), ['set_task_composer_config', 'set_task_composer_config']);
