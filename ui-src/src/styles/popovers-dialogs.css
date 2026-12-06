@@ -1247,6 +1247,101 @@
   cursor: not-allowed;
 }
 
+/* Local Configuration (Workspace & Browser Extension inside General Settings) */
+.lc-card {
+  gap: 8px;
+}
+
+.lc-status-badge {
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.lc-status-badge.is-ok {
+  background: var(--green-bg);
+  border: 1px solid var(--green-border);
+  color: var(--green-text);
+}
+
+.lc-status-badge.is-error {
+  background: var(--red-bg);
+  border: 1px solid var(--red-border);
+  color: var(--red-text);
+}
+
+.lc-status-badge.is-muted {
+  background: var(--bg-pill);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-subtle);
+}
+
+.lc-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lc-path-input {
+  flex: 1;
+  min-width: 0;
+  height: 27px;
+}
+
+.lc-hint-line {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-subtle);
+}
+
+.lc-hint-line.is-alert {
+  color: var(--red-text);
+}
+
+.lc-ext-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-divider);
+  background: var(--bg-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lc-guide-details {
+  margin-top: 2px;
+}
+
+.lc-guide-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.lc-code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-pill);
+  color: var(--text-primary);
+}
+
 .gs-footer-row {
   display: flex;
   align-items: center;

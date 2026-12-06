@@ -2332,9 +2332,35 @@ dialog.studio-dialog[open] {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
 }
-.web-reply-card { text-align: left; }
-.web-reply-card small { display: block; margin-top: .3rem; color: var(--text-secondary); }
-.web-reply-card p { margin: .65rem 0 0; color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.web-reply-card {
+  text-align: left;
+  padding: 14px 16px;
+}
+.web-reply-card strong {
+  display: block;
+  font-family: var(--font-serif);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+.web-reply-card small {
+  display: block;
+  margin-top: 3px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--text-subtle);
+  line-height: 1.45;
+}
+.web-reply-card p {
+  margin: 10px 0 0;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.68;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* Disable sizing and discrete entry animations for motion-sensitive users (`animate-to-intrinsic-sizes`) */
 @media (prefers-reduced-motion: reduce) {
