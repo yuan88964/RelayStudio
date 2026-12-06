@@ -1222,7 +1222,7 @@ export function GlobalSettingsPopover({
               </div>
             </div>
 
-            {/* Footer 3 Equal Buttons */}
+            {/* Footer 2 Equal Buttons */}
             <div className="gs-footer-row">
               <button
                 type="button"
@@ -1247,6 +1247,7 @@ export function GlobalSettingsPopover({
               <button
                 type="button"
                 className="th-btn th-btn-secondary"
+                title="打开 RelayStudio 运行数据与日志目录"
                 disabled={Boolean(busyKey)}
                 onClick={() => {
                   void hostRpc('open_workspace_folder', {}).catch((err) => {
@@ -1254,26 +1255,7 @@ export function GlobalSettingsPopover({
                   });
                 }}
               >
-                打开本地
-              </button>
-
-              <button
-                type="button"
-                className="th-btn th-btn-secondary"
-                disabled={Boolean(busyKey)}
-                onClick={() => {
-                  void (async () => {
-                    try {
-                      await hostRpc('open_browser_bridge_dir');
-                      await hostRpc('copy_clipboard', { text: 'chrome://extensions' });
-                      onToast('已打开扩展目录，并复制 chrome://extensions', 'info');
-                    } catch (err) {
-                      onToast(friendlyHostError(err), 'error');
-                    }
-                  })();
-                }}
-              >
-                浏览器扩展
+                打开数据目录
               </button>
             </div>
           </div>
