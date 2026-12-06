@@ -1016,12 +1016,14 @@ export function TaskPane({
           {/* Full-Capsule Subtitle Pills (`border-radius: 999px`) */}
           <div className="hero-capsules-row">
             <div className="hero-step-capsule">
-              <div className="mini-progress-track">
-                <div
-                  className="mini-progress-fill"
-                  style={{ width: `${Math.max(8, progressPct)}%` }}
-                />
-              </div>
+              {!(card.PromptMode === 'direct' && totalSteps === 0) && (
+                <div className="mini-progress-track">
+                  <div
+                    className="mini-progress-fill"
+                    style={{ width: `${Math.max(8, progressPct)}%` }}
+                  />
+                </div>
+              )}
               <span>
                 {totalSteps > 0
                   ? `已完成 ${completedSteps} / ${totalSteps} 步 (${progressPct}%)`

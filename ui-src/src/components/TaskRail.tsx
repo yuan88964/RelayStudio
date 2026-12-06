@@ -234,7 +234,7 @@ export function TaskRail({
           <div className="rail-filter-caption truncate-1">
             {subagentCallCount > 0
               ? `已合并 ${subagentCallCount} 次子代理调用`
-              : '仅显示网页主对话 · 停工 >15m 自动清理'}
+              : '仅主对话 · 停工 15m 自动清理'}
           </div>
         </div>
 
@@ -244,7 +244,7 @@ export function TaskRail({
             <div className="rail-empty-box">
               <div className="rail-empty-title">当前暂无进行中的任务</div>
               <div className="rail-empty-desc">
-                在右侧输入需求即可立项；ChatGPT 端直接发起的任务也会自动同步至此。
+                在右侧输入消息即可开始；各平台发起的 MCP 任务也会自动同步至此。
               </div>
               {Boolean(infra.display?.IsFault) && (
                 <button
@@ -263,7 +263,12 @@ export function TaskRail({
               const dotColor = resolveCardDotColor(card);
               const titleText = card.ShortTitle || card.Title || card.SessionKey;
               const leftSub =
-                card.StepCountText || card.RailSubtitle || card.ActionText || '等待进展';
+                card.StepCountText ||
+                (card.PromptMode === 'direct'
+                  ? card.WebLastReplyPreview
+                    ? '已收到网页回复'
+                    : '等待网页回复'
+                  : card.RailSubtitle || card.ActionText || '等待进展');
               const bracketText = formatRailTaskConfigBracket(
                 card,
                 infra.profiles?.Profiles

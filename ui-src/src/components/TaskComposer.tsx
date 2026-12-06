@@ -683,19 +683,30 @@ export function TaskComposer({
     carrierOptions.push({ Id: cfg.carrier, Label: formatShortCarrier(cfg.carrier) });
   }
 
-  // 4-State Send Button Matrix (`#L5593-L5645`)
+  // 4-State Send Button Matrix (`#L5593-L5645`) with direct-chat mode semantics
   const hasText = draft.trim().length > 0;
+  const isDirectChat = cfg.promptMode === 'direct';
+  const requiresText = isLaunchpad || (isDirectChat && cfg.targetMode !== 'new_window');
   let sendStateClass = 'state-blue';
-  let sendLabel = '🚀 在网页发起新任务 ↗';
+  let sendLabel = isDirectChat ? '发送至网页 ↗' : '🚀 在网页发起新任务 ↗';
   if (isLaunchpad) {
     sendStateClass = 'state-blue';
-    sendLabel = '🚀 在网页发起新任务 ↗';
+    sendLabel = isDirectChat ? '发送至网页 ↗' : '🚀 在网页发起新任务 ↗';
   } else if (cfg.targetMode === 'new_window') {
     sendStateClass = 'state-blue';
-    sendLabel = hasText ? '🚀 新建交接并发送 ↗' : '🚀 新建网页交接 ↗';
+    sendLabel = isDirectChat
+      ? hasText
+        ? '新窗口发送 ↗'
+        : '开启新对话 ↗'
+      : hasText
+        ? '🚀 新建交接并发送 ↗'
+        : '🚀 新建网页交接 ↗';
   } else if (hasText) {
     sendStateClass = 'state-dark';
-    sendLabel = '⚡ 发送消息 ↗';
+    sendLabel = isDirectChat ? '发送消息 ↗' : '⚡ 发送消息 ↗';
+  } else if (isDirectChat) {
+    sendStateClass = 'state-dark';
+    sendLabel = '发送消息 ↗';
   } else {
     sendStateClass = 'state-amber';
     sendLabel = '⚡ 发送“请继续” ↗';
@@ -707,8 +718,8 @@ export function TaskComposer({
   }) => {
     if (sending) return;
     const trimmed = draft.trim();
-    if (isLaunchpad && !trimmed) {
-      onToast('请先输入新任务目标或首句指令', 'warning');
+    if (requiresText && !trimmed) {
+      onToast(isDirectChat ? '请先输入要发送的消息内容' : '请先输入新任务目标或首句指令', 'warning');
       return;
     }
 
@@ -752,7 +763,10 @@ export function TaskComposer({
 
         onDraftChange('');
         const mintedKey = res.task_id || res.session_key || '';
-        onToast('✓ 已立项并下发首条指令', 'success');
+        onToast(
+          sendCfg.promptMode === 'direct' ? '✓ 已下发消息至网页端' : '✓ 已立项并下发首条指令',
+          'success'
+        );
         if (mintedKey && mintedKey !== '__new_task__') {
           onTaskCreated(mintedKey);
         } else {
@@ -822,8 +836,8 @@ export function TaskComposer({
 
   const handleSendClick = () => {
     if (sending) return;
-    if (isLaunchpad && !draft.trim()) {
-      onToast('请先输入新任务目标或首句指令', 'warning');
+    if (requiresText && !draft.trim()) {
+      onToast(isDirectChat ? '请先输入要发送的消息内容' : '请先输入新任务目标或首句指令', 'warning');
       return;
     }
 
@@ -882,10 +896,16 @@ export function TaskComposer({
   const effortLockedToWeb = cfg.provider === 'gemini' || cfg.provider === 'claude';
 
   const placeholderText = isLaunchpad
-    ? '输入新任务目标或问题（按 Enter 立项并下发，Shift+Enter 换行） ...'
+    ? isDirectChat
+      ? `输入要发送给 ${formatProviderBadge(cfg.provider)} 网页的消息（Enter 发送，Shift+Enter 换行）...`
+      : '输入新任务目标或问题（按 Enter 立项并下发，Shift+Enter 换行）...'
     : cfg.targetMode === 'new_window'
-      ? '输入追加指令（留空点击右侧按钮直接携带本任务进度账本开启新窗口交接） ...'
-      : `输入发往当前 ${formatProviderBadge(cfg.provider)} 网页的消息（留空点击右侧按钮直接发 “请继续” ） ...`;
+      ? isDirectChat
+        ? `输入要在新 ${formatProviderBadge(cfg.provider)} 网页发送的消息...`
+        : '输入追加指令（留空点击右侧按钮直接携带本任务进度账本开启新窗口交接）...'
+      : isDirectChat
+        ? `输入发往当前 ${formatProviderBadge(cfg.provider)} 网页的消息（Enter 发送，Shift+Enter 换行）...`
+        : `输入发往当前 ${formatProviderBadge(cfg.provider)} 网页的消息（留空点击右侧按钮直接发“请继续”）...`;
 
   return (
     <div className={`composer-dock ${isLaunchpad ? 'zero-task' : ''}`.trim()}>
@@ -1040,18 +1060,8 @@ export function TaskComposer({
             )}
           </div>
 
-          {/* Reasoning Effort Select (`#L6770-L6845`) */}
-          {effortLockedToWeb ? (
-            <select
-              className="composer-pill-select"
-              style={{ maxWidth: isNarrow ? '136px' : '168px', paddingRight: '24px' }}
-              aria-label="思考强度"
-              disabled
-              value="inherit"
-            >
-              <option value="inherit">🧠 跟随网页设置</option>
-            </select>
-          ) : (
+          {/* Reasoning Effort Select (ChatGPT only; hidden on Gemini/Claude where web controls effort) */}
+          {!effortLockedToWeb && (
             <select
               className="composer-pill-select"
               style={{ maxWidth: isNarrow ? '136px' : '168px', paddingRight: '24px' }}
@@ -1190,62 +1200,64 @@ export function TaskComposer({
               <span>{isNarrow ? '重发' : '自动重发'}</span>
             </label>
 
-            <select
-              className="composer-mini-select"
-              aria-label="停顿阈值"
-              title="选择停顿多久后自动触发重发（默认停顿 3 分钟）"
-              value={String(cfg.stallSeconds)}
-              disabled={!cfg.autoResendEnabled}
-              onChange={(e) =>
-                commitConfigPatch({
-                  stallSeconds:
-                    Number((e.currentTarget as HTMLSelectElement).value) || 180,
-                })
-              }
-            >
-              {!STALL_PRESETS.some((p) => p.value === cfg.stallSeconds) && (
-                <option value={String(cfg.stallSeconds)}>
-                  {cfg.stallSeconds < 60
-                    ? `停顿 ${cfg.stallSeconds} 秒`
-                    : `停顿 ${Math.round(cfg.stallSeconds / 60)} 分钟`}
-                </option>
-              )}
-              {STALL_PRESETS.map((p) => (
-                <option key={p.value} value={String(p.value)}>
-                  {isNarrow ? p.shortLabel : p.label}
-                </option>
-              ))}
-            </select>
+            {cfg.autoResendEnabled && (
+              <>
+                <select
+                  className="composer-mini-select"
+                  aria-label="停顿阈值"
+                  title="选择停顿多久后自动触发重发（默认停顿 3 分钟）"
+                  value={String(cfg.stallSeconds)}
+                  onChange={(e) =>
+                    commitConfigPatch({
+                      stallSeconds:
+                        Number((e.currentTarget as HTMLSelectElement).value) || 180,
+                    })
+                  }
+                >
+                  {!STALL_PRESETS.some((p) => p.value === cfg.stallSeconds) && (
+                    <option value={String(cfg.stallSeconds)}>
+                      {cfg.stallSeconds < 60
+                        ? `停顿 ${cfg.stallSeconds} 秒`
+                        : `停顿 ${Math.round(cfg.stallSeconds / 60)} 分钟`}
+                    </option>
+                  )}
+                  {STALL_PRESETS.map((p) => (
+                    <option key={p.value} value={String(p.value)}>
+                      {isNarrow ? p.shortLabel : p.label}
+                    </option>
+                  ))}
+                </select>
 
-            <select
-              className="composer-mini-select"
-              aria-label="最大自动重试次数"
-              title="选择原窗口连续唤醒重试几次无果后自动切换新窗口交接（默认重试 1 次）"
-              value={String(cfg.maxRetries)}
-              disabled={!cfg.autoResendEnabled}
-              onChange={(e) =>
-                commitConfigPatch({
-                  maxRetries: Number((e.currentTarget as HTMLSelectElement).value) || 1,
-                })
-              }
-            >
-              {!RETRY_PRESETS.some((r) => r.value === cfg.maxRetries) && (
-                <option value={String(cfg.maxRetries)}>
-                  {isNarrow ? `${cfg.maxRetries}次` : `重试 ${cfg.maxRetries} 次`}
-                </option>
-              )}
-              {RETRY_PRESETS.map((r) => (
-                <option key={r.value} value={String(r.value)}>
-                  {isNarrow ? r.shortLabel : r.label}
-                </option>
-              ))}
-            </select>
+                <select
+                  className="composer-mini-select"
+                  aria-label="最大自动重试次数"
+                  title="选择原窗口连续唤醒重试几次无果后自动切换新窗口交接（默认重试 1 次）"
+                  value={String(cfg.maxRetries)}
+                  onChange={(e) =>
+                    commitConfigPatch({
+                      maxRetries: Number((e.currentTarget as HTMLSelectElement).value) || 1,
+                    })
+                  }
+                >
+                  {!RETRY_PRESETS.some((r) => r.value === cfg.maxRetries) && (
+                    <option value={String(cfg.maxRetries)}>
+                      {isNarrow ? `${cfg.maxRetries}次` : `重试 ${cfg.maxRetries} 次`}
+                    </option>
+                  )}
+                  {RETRY_PRESETS.map((r) => (
+                    <option key={r.value} value={String(r.value)}>
+                      {isNarrow ? r.shortLabel : r.label}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
           </div>
 
           <button
             type="button"
             className={`composer-send-cta ${sendStateClass}`}
-            disabled={sending || (isLaunchpad && !hasText)}
+            disabled={sending || (requiresText && !hasText)}
             onClick={handleSendClick}
           >
             <span>{sending ? '派发中…' : sendLabel}</span>

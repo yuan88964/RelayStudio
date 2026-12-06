@@ -868,9 +868,9 @@ dialog.studio-dialog[open] {
 }
 
 .rail-filter-caption {
-  font-size: 10.5px;
-  color: var(--text-faint);
-  line-height: 1.3;
+  font-size: 11px;
+  color: var(--text-subtle);
+  line-height: 1.35;
 }
 
 .rail-session-list {
