@@ -27,6 +27,12 @@
   ],
   "content_scripts": [
     {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["gemini-page-hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
       "matches": [
         "https://chatgpt.com/*",
         "https://chat.openai.com/*"
@@ -48,6 +54,21 @@
         "bridge-content.js"
       ],
       "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "icon-32.png",
+        "icon-48.png",
+        "icon-128.png"
+      ],
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://claude.ai/*",
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ]
     }
   ]
 }

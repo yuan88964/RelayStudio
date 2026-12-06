@@ -88,6 +88,9 @@ class AuthorizationHTTPMixin:
             "small{overflow-wrap:anywhere;color:#8192ab}code{overflow-wrap:anywhere;color:#93c5fd}"
         )
         page = ("<!doctype html><html lang='zh-CN'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<link rel='icon' type='image/png' sizes='256x256' href='/icon-256.png'>"
+                "<link rel='icon' type='image/png' sizes='32x32' href='/icon-32.png'>"
+                "<link rel='shortcut icon' href='/favicon.ico'>"
                 "<title>Relay Studio 授权</title><style>" + style + "</style><main>" + body + "</main></html>")
         payload = page.encode("utf-8")
         self.send_response(200)
@@ -96,7 +99,7 @@ class AuthorizationHTTPMixin:
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" + nonce +
+        self.send_header("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-" + nonce +
                          "'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         cookie = getattr(self, "_consent_set_cookie", "")
         if cookie:
@@ -282,6 +285,7 @@ class AuthorizationHTTPMixin:
         self._send_json(200, {"issuer": base, "authorization_endpoint": base + "/oauth/authorize",
                              "token_endpoint": base + "/oauth/token", "registration_endpoint": base + "/oauth/register",
                              "revocation_endpoint": base + "/oauth/revoke", "response_types_supported": ["code"],
+                             "logo_uri": base + "/icon-256.png",
                              "grant_types_supported": ["authorization_code", "refresh_token"],
                              "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
                              "code_challenge_methods_supported": ["S256"], "scopes_supported": sorted(SCOPES)}, head_only=head_only)

@@ -2184,6 +2184,13 @@ dialog.studio-dialog[open] {
   word-break: break-all;
 }
 
+.gemini-entry-row { display: flex; gap: .5rem; align-items: center; padding: .2rem .65rem; }
+.gemini-entry-row input { flex: 1; min-width: 0; font: inherit; font-size: .8rem; }
+.gemini-entry-row button { flex: none; font-size: .78rem; }
+.web-reply-card { text-align: left; }
+.web-reply-card small { display: block; margin-top: .3rem; color: var(--text-secondary); }
+.web-reply-card p { margin: .65rem 0 0; color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+
 /* Disable sizing and discrete entry animations for motion-sensitive users (`animate-to-intrinsic-sizes`) */
 @media (prefers-reduced-motion: reduce) {
   .task-rail,

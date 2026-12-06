@@ -116,4 +116,63 @@ check('describePublicTunnel aligns open+pending and open+unreachable action stat
   assert.equal(externalUnreachable.text, '已开启 · 暂无法访问');
 });
 
-console.log(JSON.stringify({ suite: 'ui-composer-and-models', passed, failed: 0 }));
+async function checkSlowConfigCommit() {
+  const calls = [], releases = [], refs = [];
+  let refIndex = 0, now = 0;
+  const noop = () => {};
+  const modules = {
+    'preact/hooks': { useState: (initial) => [initial, noop], useEffect: noop,
+      useRef: (initial) => refs[refIndex++] ??= { current: initial } },
+    '../utils/formatters': formatters, './Dialogs': {}, '../services/hostBridge': {},
+    '../services/studioHub': { postStudioAction: (_url, _token, payload) => {
+      calls.push(payload);
+      return payload.action === 'set_task_composer_config' ? new Promise(resolve => releases.push(resolve)) : Promise.resolve({});
+    } },
+  };
+  const source = fs.readFileSync(path.join(__dirname, '../ui-src/src/components/TaskComposer.tsx'), 'utf8');
+  const { outputText } = ts.transpileModule(source, { fileName: 'TaskComposer.tsx', compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React, jsxFactory: 'h',
+  } });
+  const sandbox = { exports: {}, require: name => modules[name], h: require('../ui-src/node_modules/preact').h,
+    Date: class extends Date { static now() { return now; } }, window: { setTimeout: noop, clearTimeout: noop } };
+  vm.runInNewContext(outputText, sandbox);
+  const preset = { provider: 'gemini', project_prefix: '', prompt_mode: 'direct' };
+  function render() {
+    refIndex = 0;
+    const view = sandbox.exports.TaskComposer({ isLaunchpad: true, sessionKey: '__new_task__', draft: '继续',
+      infra: { profiles: { EnabledPlatforms: ['gemini'] } }, paneCount: 1,
+      snapshot: { web_bridge: { session_bindings: { __new_task__: preset } } },
+      onActionSettled: noop, onDraftChange: noop, onToast: noop });
+    function* walk(node) {
+      if (!node?.props) return;
+      yield node;
+      for (const child of [node.props.children].flat(Infinity)) yield* walk(child);
+    }
+    return [...walk(view)];
+  }
+  const entry = view => view.find(n => n.props['aria-label'] === 'Gemini 可选入口').props;
+  const view = render();
+  entry(view).onBlur({ currentTarget: { value: '/u/1/app' } });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  now = 9000;
+  const slowView = render();
+  assert.equal(entry(slowView).defaultValue, 'https://gemini.google.com/u/1/app');
+  slowView.find(n => n.type === 'textarea').props.onKeyDown({ key: 'Enter', preventDefault: noop });
+  entry(slowView).onBlur({ currentTarget: { value: '/u/2/app' } });
+  releases.shift()();
+  await flush();
+  assert.deepEqual(calls.map(c => c.action), ['set_task_composer_config', 'set_task_composer_config']);
+  preset.carrier = 'Chrome:Profile 1';
+  render();
+  releases.shift()();
+  await flush();
+  assert.equal(calls[2].action, 'create_task');
+  assert.equal(calls[2].project_prefix, 'https://gemini.google.com/u/2/app');
+  assert.equal(calls[2].carrier, 'Chrome:Profile 1');
+}
+
+checkSlowConfigCommit().then(() => {
+  console.log('PASS slow config commits keep optimistic edits and send the latest configuration');
+  console.log(JSON.stringify({ suite: 'ui-composer-and-models', passed: passed + 1, failed: 0 }));
+}).catch(err => { console.error(err); process.exitCode = 1; });

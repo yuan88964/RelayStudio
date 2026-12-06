@@ -117,7 +117,7 @@ function makeEnv({clickFetch = false, streamChunks = null, streamFail = false, o
       if (generating && sel.includes('Stop response')) return [{disabled:false, getAttribute(){return null}, getBoundingClientRect(){return {width:20,height:20}}}];
       if (/conversation-error/.test(sel)) return errorNodes;
       if (sel === '[data-message-author-role]') return messageNodes;
-      if (sendButton && (sel.includes('send') || sel.includes('Send') || sel.includes('发送'))) return [button];
+      if (sendButton && ['button.send-button', 'button[data-testid="send-button"]', 'button[aria-label="Send message"]'].includes(sel)) return [button];
       return [];
     },
     addEventListener() {},

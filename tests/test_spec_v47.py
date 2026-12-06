@@ -506,7 +506,7 @@ class Slice24GuardianOptionA(V47Base):
     def test_pending_wakeup_upgraded_only_when_handover_condition_met(self):
         now = time.time()
         pending = {"id": "msg_pending01", "session_key": self.TID, "mode": "in_place_wakeup", "status": "pending",
-                   "conv_uuid": self.CONV, "created_at": iso(now - 5)}
+                   "conv_uuid": self.CONV, "created_at": iso(now - 5), "is_auto_wakeup": True}
         self.arrange(queue=[dict(pending)])
         self.assertEqual(self.tick()["actions"], [])
         self.assertEqual(next(x for x in self.state()["queue"] if x["id"] == "msg_pending01")["mode"], "in_place_wakeup")

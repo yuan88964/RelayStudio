@@ -3,6 +3,7 @@ import type {
   HostInfraBundle,
   ModelCatalogItem,
   PlatformId,
+  PromptMode,
   StudioSessionCard,
   StudioSnapshot,
   TargetMode,
@@ -32,13 +33,15 @@ export interface TaskComposerProps {
   draft: string;
   textareaRef?: { current: HTMLTextAreaElement | null };
   onDraftChange: (nextDraft: string) => void;
-  onTargetSelectionChange?: (provider: PlatformId, carrier: string) => void;
+  onTargetSelectionChange?: (provider: PlatformId, carrier: string, projectPrefix: string) => void;
   onTaskCreated: (newSessionKey: string) => void;
   onActionSettled: () => void;
   onToast: (message: string, level?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
 interface ComposerConfigState {
+  promptMode: PromptMode;
+  projectPrefix: string;
   targetMode: TargetMode;
   provider: PlatformId;
   carrier: string;
@@ -56,7 +59,38 @@ interface OptimisticLockEntry {
 }
 
 const OPTIMISTIC_LOCK_MS = 8_000;
+
+function platformMode(provider: PlatformId, value?: string): PromptMode {
+  return value === 'direct' || value === 'mcp_task' ? value : provider === 'gemini' ? 'direct' : 'mcp_task';
+}
+
+function geminiPrefix(value: string): string | null {
+  const raw = value.trim();
+  if (!raw) return '';
+  const path = raw.replace(/^https:\/\/gemini\.google\.com(?=\/)/, '');
+  if (/^\/app\/?(?:[?#].*)?$/.test(path)) return '';
+  const match = path.match(/^(\/(?:u\/\d+\/(?:app|gem\/[\w-]+)|gem\/[\w-]+))(?:[/?#]|$)/);
+  return match ? 'https://gemini.google.com' + match[1] : null;
+}
 const optimisticLocks = new Map<string, OptimisticLockEntry>();
+const configCommitChains = new Map<string, Promise<void>>();
+
+function currentConfigLock(key: string) {
+  const lock = optimisticLocks.get(key);
+  if (lock && (configCommitChains.has(key) || Date.now() < lock.until)) return lock;
+  optimisticLocks.delete(key);
+  return undefined;
+}
+
+async function waitForConfigCommits(key: string) {
+  let tail = configCommitChains.get(key);
+  while (tail) {
+    await tail;
+    const next = configCommitChains.get(key);
+    if (next === tail) break;
+    tail = next;
+  }
+}
 
 const ORDERED_PLATFORMS: PlatformId[] = ['chatgpt', 'gemini', 'claude'];
 
@@ -234,6 +268,8 @@ export function TaskComposer({
         carr = card.CarrierByProvider?.[prov] || fallbackNonDesktopCarrier;
       }
       return {
+        promptMode: platformMode(prov, card.PromptMode || 'mcp_task'),
+        projectPrefix: card.ProjectPrefix || '',
         targetMode: card.TargetMode === 'new_window' ? 'new_window' : 'follow_window',
         provider: prov,
         carrier: carr,
@@ -266,14 +302,18 @@ export function TaskComposer({
       carr = fallbackNonDesktopCarrier;
     }
 
+    const samePlatform = prov === normalizePlatformId(launchpadBinding?.provider);
+    const promptMode = platformMode(prov, samePlatform ? launchpadBinding?.prompt_mode : launchpadBinding?.prompt_mode_by_provider?.[prov]);
     return {
+      promptMode,
+      projectPrefix: (samePlatform ? launchpadBinding?.project_prefix : launchpadBinding?.project_prefix_by_provider?.[prov]) || '',
       targetMode: launchpadBinding?.target_mode === 'new_window' ? 'new_window' : 'follow_window',
       provider: prov,
       carrier: carr,
       targetModel: launchpadBinding?.target_model || arCfg?.default_target_model || 'inherit',
       reasoningEffort:
         launchpadBinding?.reasoning_effort || arCfg?.default_reasoning_effort || 'inherit',
-      autoResendEnabled: launchpadBinding?.auto_resend_enabled ?? arCfg?.enabled ?? true,
+      autoResendEnabled: (samePlatform ? launchpadBinding?.auto_resend_enabled : undefined) ?? (promptMode === 'direct' ? false : arCfg?.enabled ?? true),
       stallSeconds: Number(launchpadBinding?.stall_seconds || arCfg?.stall_seconds || 180),
       maxRetries: Number(launchpadBinding?.max_retries || arCfg?.max_retries || 1),
     };
@@ -281,10 +321,13 @@ export function TaskComposer({
 
   const serverCfg = resolveServerConfig();
   const serverRev = snapshot?.rev || '';
-  const rawLock = optimisticLocks.get(effectiveBindingKey);
-  let activeLock = rawLock && Date.now() < rawLock.until ? rawLock : undefined;
+  const serverSlot = useRef({ key: effectiveBindingKey, config: serverCfg });
+  if (serverSlot.current.key !== effectiveBindingKey) serverSlot.current = { key: effectiveBindingKey, config: serverCfg };
+  const latestServer = serverSlot.current;
+  latestServer.config = serverCfg;
+  let activeLock = currentConfigLock(effectiveBindingKey);
   if (
-    activeLock &&
+    activeLock && !configCommitChains.has(effectiveBindingKey) &&
     serverRev &&
     serverRev !== activeLock.baseRev &&
     doesLockPatchMatchServer(activeLock.patch, serverCfg)
@@ -297,11 +340,12 @@ export function TaskComposer({
     : serverCfg;
 
   useEffect(() => {
-    onTargetSelectionChange?.(cfg.provider, cfg.carrier);
-  }, [cfg.provider, cfg.carrier, onTargetSelectionChange]);
+    onTargetSelectionChange?.(cfg.provider, cfg.carrier, cfg.projectPrefix);
+  }, [cfg.provider, cfg.carrier, cfg.projectPrefix, onTargetSelectionChange]);
 
   const commitConfigPatch = (patch: Partial<ComposerConfigState>) => {
-    const mergedPatch = { ...(activeLock ? activeLock.patch : {}), ...patch };
+    const currentPatch = currentConfigLock(effectiveBindingKey)?.patch;
+    const mergedPatch = { ...currentPatch, ...patch };
     const lockEntry: OptimisticLockEntry = {
       until: Date.now() + OPTIMISTIC_LOCK_MS,
       baseRev: serverRev,
@@ -310,13 +354,6 @@ export function TaskComposer({
 
     optimisticLocks.set(effectiveBindingKey, lockEntry);
     setTick((t) => t + 1);
-
-    if (unlockTimerRef.current !== null) {
-      window.clearTimeout(unlockTimerRef.current);
-    }
-    unlockTimerRef.current = window.setTimeout(() => {
-      setTick((t) => t + 1);
-    }, OPTIMISTIC_LOCK_MS + 40);
 
     const changedFields: string[] = [];
     const actionPayload: Record<string, unknown> = {
@@ -327,9 +364,21 @@ export function TaskComposer({
       actionPayload.target_mode = patch.targetMode;
       changedFields.push('target_mode');
     }
+    const restoreLaunchpadPreset = isLaunchpad && patch.provider !== undefined;
+    if (patch.promptMode !== undefined && !restoreLaunchpadPreset) {
+      actionPayload.prompt_mode = patch.promptMode;
+      changedFields.push('prompt_mode');
+    }
+    if (patch.projectPrefix !== undefined && patch.provider === undefined) {
+      // A provider switch restores its prefix on the hub; only an input edit overrides it.
+      actionPayload.project_prefix = patch.projectPrefix;
+      changedFields.push('project_prefix');
+    }
     if (patch.provider !== undefined) {
       actionPayload.provider = patch.provider;
       changedFields.push('provider');
+    } else if (patch.projectPrefix !== undefined || patch.promptMode !== undefined || patch.autoResendEnabled !== undefined) {
+      actionPayload.target_provider = currentPatch?.provider ?? serverCfg.provider;
     }
     if (patch.carrier !== undefined) {
       actionPayload.carrier = patch.carrier;
@@ -344,7 +393,7 @@ export function TaskComposer({
       actionPayload.reasoning_effort = patch.reasoningEffort;
       changedFields.push('reasoning_effort');
     }
-    if (patch.autoResendEnabled !== undefined) {
+    if (patch.autoResendEnabled !== undefined && !restoreLaunchpadPreset) {
       actionPayload.auto_resend_enabled = patch.autoResendEnabled;
       changedFields.push('auto_resend_enabled');
     }
@@ -358,16 +407,28 @@ export function TaskComposer({
     }
     actionPayload.changed_fields = changedFields;
 
-    void postStudioAction(infra.shieldBaseUrl, infra.studioToken, actionPayload)
-      .then(() => {
+    const commit = (configCommitChains.get(effectiveBindingKey) ?? Promise.resolve())
+      .catch(() => {})
+      .then(async () => {
+        await postStudioAction(infra.shieldBaseUrl, infra.studioToken, actionPayload);
+        if (optimisticLocks.get(effectiveBindingKey) === lockEntry) {
+          lockEntry.until = Date.now() + OPTIMISTIC_LOCK_MS;
+          if (unlockTimerRef.current !== null) window.clearTimeout(unlockTimerRef.current);
+          unlockTimerRef.current = window.setTimeout(() => setTick((t) => t + 1), OPTIMISTIC_LOCK_MS + 40);
+        }
         onActionSettled();
-      })
+      });
+    configCommitChains.set(effectiveBindingKey, commit);
+    void commit
       .catch((err) => {
         if (optimisticLocks.get(effectiveBindingKey) === lockEntry) {
           optimisticLocks.delete(effectiveBindingKey);
           setTick((t) => t + 1);
         }
         onToast(friendlyHostError(err, '保存配置失败'), 'error');
+      })
+      .finally(() => {
+        if (configCommitChains.get(effectiveBindingKey) === commit) configCommitChains.delete(effectiveBindingKey);
       });
   };
 
@@ -474,6 +535,14 @@ export function TaskComposer({
     };
 
     if (nextProv !== cfg.provider) {
+      const binding = snapshot?.web_bridge?.session_bindings?.[effectiveBindingKey];
+      patch.projectPrefix = binding?.project_prefix_by_provider?.[nextProv] || '';
+      if (isLaunchpad) {
+        patch.promptMode = platformMode(nextProv, binding?.prompt_mode_by_provider?.[nextProv]);
+        patch.autoResendEnabled = patch.promptMode !== 'direct';
+      } else {
+        patch.targetMode = 'new_window';
+      }
       const savedForPlat =
         card?.CarrierByProvider?.[nextProv] ||
         launchpadBinding?.carrier_by_provider?.[nextProv] ||
@@ -500,7 +569,7 @@ export function TaskComposer({
 
     setModelMenuOpen(false);
     commitConfigPatch(patch);
-    onToast(`✓ 本任务模型已设为：${labelForToast}`, 'success');
+    onToast(!isLaunchpad && nextProv !== cfg.provider ? '下次发送将在新平台开启新会话。' : `✓ 本任务模型已设为：${labelForToast}`, 'success');
   };
 
   // Bidirectional GPT Instant <-> Thinking linkage across live dynamic catalog
@@ -597,6 +666,11 @@ export function TaskComposer({
 
     setSending(true);
     try {
+      await waitForConfigCommits(effectiveBindingKey);
+      const sendCfg = {
+        ...latestServer.config,
+        ...currentConfigLock(effectiveBindingKey)?.patch,
+      };
       if (isLaunchpad) {
         const res = await postStudioAction<{
           ok: boolean;
@@ -607,12 +681,15 @@ export function TaskComposer({
           message?: { prompt?: string };
         }>(infra.shieldBaseUrl, infra.studioToken, {
           action: 'create_task',
+          prompt_mode: sendCfg.promptMode,
+          project_prefix: sendCfg.projectPrefix,
+          auto_resend_enabled: sendCfg.autoResendEnabled,
           user_text: trimmed,
-          provider: cfg.provider,
-          browser_profile: cfg.carrier,
-          carrier: cfg.carrier,
-          target_model: cfg.targetModel,
-          reasoning_effort: cfg.reasoningEffort,
+          provider: sendCfg.provider,
+          browser_profile: sendCfg.carrier,
+          carrier: sendCfg.carrier,
+          target_model: sendCfg.targetModel,
+          reasoning_effort: sendCfg.reasoningEffort,
           open_browser: true,
           is_single_pane_replace: paneCount === 1,
         });
@@ -634,7 +711,7 @@ export function TaskComposer({
       }
 
       const mode =
-        cfg.targetMode === 'new_window'
+        sendCfg.targetMode === 'new_window'
           ? 'new_window_handover'
           : trimmed
             ? 'custom_message'
@@ -655,11 +732,11 @@ export function TaskComposer({
         user_text: trimmed,
         command_count: card?.CommandCount || 0,
         progress_percent: card?.ProgressPercent || 0,
-        provider: cfg.provider,
-        browser_profile: cfg.carrier,
-        carrier: cfg.carrier,
-        target_model: cfg.targetModel,
-        reasoning_effort: cfg.reasoningEffort,
+        provider: sendCfg.provider,
+        browser_profile: sendCfg.carrier,
+        carrier: sendCfg.carrier,
+        target_model: sendCfg.targetModel,
+        reasoning_effort: sendCfg.reasoningEffort,
         defer_until_stopped: deferUntilStopped,
         stop_and_retire: stopAndRetire,
         open_browser: mode === 'new_window_handover' && !deferUntilStopped,
@@ -760,8 +837,37 @@ export function TaskComposer({
           }}
         />
 
-        {/* Middle Row: [跟随原窗口 | 新建网页交接] + [🤖 模型 ▾] + [🧠 思考强度 ▾] + [💻 宿主载体 ▾] */}
+        {cfg.provider === 'gemini' && (
+          <div className="gemini-entry-row">
+            <input key={effectiveBindingKey + ':' + cfg.projectPrefix}
+              aria-label="Gemini 可选入口" defaultValue={cfg.projectPrefix}
+              placeholder="可选入口：/u/1/app 或 Gem 链接（留空默认 /app）"
+              onKeyDown={e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); e.currentTarget.blur(); } }}
+              onBlur={e => {
+                const prefix = geminiPrefix(e.currentTarget.value);
+                e.currentTarget.value = prefix ?? cfg.projectPrefix;
+                if (prefix === null) onToast('请输入 Gemini 账号入口或 Gem 链接。', 'warning');
+                else if (prefix !== cfg.projectPrefix) commitConfigPatch({ projectPrefix: prefix });
+              }} />
+            <button type="button" onMouseDown={e => e.preventDefault()} onClick={e => {
+              const input = e.currentTarget.previousElementSibling as HTMLInputElement;
+              input.value = '';
+              if (cfg.projectPrefix) commitConfigPatch({ projectPrefix: '' });
+            }}>清空</button>
+          </div>
+        )}
         <div className="composer-middle-row composer-toolbar">
+          {isLaunchpad && (
+            <div className="segmented-toggle" role="group" aria-label="提示词模式">
+              {(['direct', 'mcp_task'] as const).map(mode => (
+                <button key={mode} type="button" className={'seg-btn' + (cfg.promptMode === mode ? ' active' : '')}
+                  aria-pressed={cfg.promptMode === mode}
+                  onClick={() => { if (mode !== cfg.promptMode) commitConfigPatch({ promptMode: mode, autoResendEnabled: mode !== 'direct' }); }}>
+                  {mode === 'direct' ? '直发原文' : 'MCP 任务'}
+                </button>
+              ))}
+            </div>
+          )}
           {!isLaunchpad && (
             <div className="segmented-toggle" role="group" aria-label="派发窗口模式">
               <button

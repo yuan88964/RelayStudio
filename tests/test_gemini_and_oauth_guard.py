@@ -1,3 +1,4 @@
+import copy
 import http.client
 import json
 import os
@@ -11,9 +12,10 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from socketserver import ThreadingMixIn
-from http.server import HTTPServer
+from unittest.mock import patch
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -890,6 +892,507 @@ function visibleEl(props = {}) {
         )
         self.assertEqual(proc.returncode, 0, f"Node VM suite failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         self.assertIn("ALL_GEMINI_EXTENSION_ASSERTIONS_PASSED", proc.stdout)
+
+
+class GeminiDirectChatTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="relay-gemini-direct-")
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name) / "data"
+        self.tasks = Path(tmp.name) / "tasks"
+        self.wb = self.data / "logs" / "web-bridge-state.json"
+        self.wb.parent.mkdir(parents=True)
+        self.tasks.mkdir()
+        self.enterContext(patch.dict(os.environ, {"RELAYSTUDIO_DATA_DIR": str(self.data)}))
+
+    def action(self, action, **kwargs):
+        res = shield.handle_studio_action(
+            str(self.data), str(self.tasks), str(self.wb), {"action": action, "no_launch": True, **kwargs}
+        )
+        self.assertTrue(res["ok"], res)
+        return res
+
+    def state(self):
+        # Read disk, not the in-memory polling cache: substantive changes must survive restart.
+        return json.loads(self.wb.read_text(encoding="utf-8-sig"))
+
+    def config(self, session_key, **kwargs):
+        return self.action("set_task_composer_config", session_key=session_key, **kwargs)
+
+    def test_provider_scoped_edits_arrive_before_launchpad_switch(self):
+        key = "__new_task__"
+        prefix = "https://gemini.google.com/u/1/app"
+        for field, value, expected_prefix, expected_mode in (
+            ("project_prefix", "/u/1/app", prefix, "direct"),
+            ("project_prefix", "", "", "direct"),
+            ("prompt_mode", "mcp_task", prefix, "mcp_task"),
+        ):
+            with self.subTest(field=field, value=value):
+                self.config(key, provider="gemini", project_prefix=prefix if value != "/u/1/app" else "",
+                            prompt_mode="direct")
+                self.config(key, provider="chatgpt")
+                self.config(key, provider="gemini", changed_fields=[field, "provider"], **{field: value})
+                for late_switch in (False, True):
+                    if late_switch:
+                        self.config(key, provider="gemini", changed_fields=["provider"])
+                    binding = self.state()["session_bindings"][key]
+                    self.assertEqual((binding["provider"], binding["project_prefix"], binding["prompt_mode"]),
+                                     ("gemini", expected_prefix, expected_mode))
+                    self.assertEqual(binding["project_prefix_by_provider"]["gemini"], expected_prefix)
+                    self.assertEqual(binding["prompt_mode_by_provider"]["gemini"], expected_mode)
+
+    def test_targeted_gemini_edit_never_switches_chatgpt_back(self):
+        key = "__new_task__"
+        chat_prefix = "https://chatgpt.com/g/g-p-kept"
+        for switch_first in (False, True):
+            with self.subTest(switch_first=switch_first):
+                self.config(key, provider="chatgpt", project_prefix=chat_prefix, prompt_mode="mcp_task")
+                self.config(key, provider="gemini", project_prefix="/u/1/app", prompt_mode="mcp_task")
+
+                def switch():
+                    self.config(key, provider="chatgpt", conv_uuid="chat_room", changed_fields=["provider"])
+
+                if switch_first:
+                    switch()
+                self.config(key, target_provider="gemini", project_prefix="/u/2/app", prompt_mode="direct",
+                            auto_resend_enabled=False, changed_fields=["project_prefix", "prompt_mode", "auto_resend_enabled"])
+                if not switch_first:
+                    switch()
+                b = self.state()["session_bindings"][key]
+                self.assertEqual((b["provider"], b["conv_uuid"], b["project_prefix"], b["prompt_mode"],
+                                  b["auto_resend_enabled"]), ("chatgpt", "chat_room", chat_prefix, "mcp_task", True))
+                self.assertEqual(b["project_prefix_by_provider"]["gemini"], "https://gemini.google.com/u/2/app")
+                self.assertEqual(b["prompt_mode_by_provider"]["gemini"], "direct")
+
+    def test_legacy_create_ignores_direct_preset_unless_explicit(self):
+        for provider in ("chatgpt", "claude"):
+            with self.subTest(provider=provider):
+                self.config("__new_task__", provider=provider, prompt_mode="direct")
+                legacy = self.action("create_task", provider=provider, user_text="检查进度")
+                explicit = self.action("create_task", provider=provider, user_text="检查进度", prompt_mode="direct")
+                bindings = self.state()["session_bindings"]
+                self.assertEqual(bindings[legacy["task_id"]]["prompt_mode"], "mcp_task")
+                self.assertIn("【本机已立项任务契约", legacy["message"]["text"])
+                self.assertEqual(bindings[explicit["task_id"]]["prompt_mode"], "direct")
+                self.assertEqual(explicit["message"]["text"], "检查进度")
+
+    def test_reply_owner_rejects_stale_sibling_but_accepts_reload(self):
+        wb = shield._default_web_bridge_state()
+        key = "tsk_room"
+        wb["session_bindings"][key] = shield._ensure_binding_entry({"provider": "gemini", "conv_uuid": "room"})
+
+        def poll(tab, seq, preview, stamp, room="room", generating=False):
+            now = f"2026-12-01T00:{stamp}Z"
+            shield._update_tab_and_bindings(wb, {
+                "provider": "gemini", "conv_uuid": room, "tab_id": tab, "page_hints": [key] if room == "room" else [],
+                "last_reply_preview": preview, "last_reply_turn_seq": seq, "is_generating": generating,
+            }, "Chrome", "Chrome:Default", {}, now)
+            b = wb["session_bindings"][key]
+            return (b["last_reply_preview"], b["last_reply_turn_seq"], b["last_reply_at"],
+                    b["last_reply_tab_id"], b["tab_id"])
+
+        original = poll("B", 5, "最新回复", "00:01")
+        self.assertEqual(original, ("最新回复", 5, "2026-12-01T00:00:01Z", "chrome:default#B", "B"))
+        self.assertEqual(poll("A", 3, "旧回复", "00:02"), original)
+        self.assertEqual(poll("A", 5, "同序号旧回复", "00:03"), original)
+        reloaded = poll("B", 1, "重新加载后的回复", "00:04")
+        self.assertEqual(reloaded, ("重新加载后的回复", 1, "2026-12-01T00:00:04Z", "chrome:default#B", "B"))
+        self.assertEqual(poll("A", 5, "旧的第五轮", "00:05"), reloaded)
+        generating = poll("A", 0, "", "00:06", generating=True)
+        self.assertEqual(generating, (*reloaded[:3], "chrome:default#A", "A"))
+        self.assertEqual(poll("A", 1, "A新回复", "00:07")[0], "A新回复")
+        settled = poll("B", 1, "接手生成", "00:08", generating=True)
+        self.assertEqual(settled, ("接手生成", 1, "2026-12-01T00:00:08Z", "chrome:default#B", "B"))
+        poll("B", 0, "", "00:09", room="")
+        self.assertEqual(poll("A", 8, "重载期间的旧回复", "00:10"), settled)
+        self.assertEqual(poll("A", 1, "原标签已过期", "01:10")[3:], ("chrome:default#A", "A"))
+        poll("A", 3, "其他房间", "01:11", room="other")
+        self.assertEqual(poll("B", 1, "原标签仍在线", "01:12")[3:], ("chrome:default#A", "A"))
+        self.assertEqual(poll("B", 1, "原标签已离线", "02:12")[3:], ("chrome:default#B", "B"))
+
+    def test_batch_named_profile_survives_generic_tab_and_ack(self):
+        profile = "Chrome:Profile 1"
+        created = self.action("create_task", provider="gemini", browser_profile=profile, user_text="你好")
+        key = created["task_id"]
+        tab = {"provider": "gemini", "tab_id": "42", "conv_uuid": "", "browser_profile": "Chrome:Default",
+               "url": created["handover_url"]}
+
+        def poll(host):
+            return shield.handle_web_bridge_poll(str(self.wb), str(self.tasks), {
+                "browser": "Chrome", "browser_profile": host, "browser_instance_id": "inst_named", "tabs": [tab],
+            })["dispatches"]
+
+        self.assertEqual([d["msg_id"] for d in poll("Chrome:Default")], [created["message_id"]])
+        state = self.state()
+        self.assertEqual(state["tabs"]["42"]["browser_profile"], profile)
+        self.assertEqual(state["queue"][0]["claimed_tab_profile"], profile)
+        self.assertTrue(shield.handle_web_bridge_ack_deliver(str(self.wb), dict(tab, msg_id=created["message_id"]))["ok"])
+        self.assertEqual(self.state()["session_bindings"][key]["tab_host_profile"], profile)
+        followup = self.action("enqueue_message", session_key=key, user_text="继续")
+        tab.update(url="https://gemini.google.com/app/named_room", conv_uuid="named_room", browser_profile=profile)
+        self.assertEqual([(d["msg_id"], d["conv_uuid"]) for d in poll(profile)],
+                         [(followup["message_id"], "named_room")])
+        self.assertEqual(self.state()["session_bindings"][key]["conv_uuid"], "named_room")
+        self.assertEqual(poll(profile), [])
+
+    def test_same_room_claim_and_vital_probes_are_host_isolated(self):
+        key = "tsk_host_isolation"
+        self.config(key, provider="gemini", conv_uuid="shared", tab_id="42", browser_profile="Chrome:Default",
+                    target_mode="follow_window")
+        message = self.action("enqueue_message", session_key=key, mode="custom_message", user_text="仅发送给 Chrome")
+        tab = {"provider": "gemini", "tab_id": "42", "conv_uuid": "shared", "page_hints": [key]}
+
+        def poll(browser):
+            return shield.handle_web_bridge_poll(str(self.wb), str(self.tasks), {
+                "browser": browser, "browser_profile": f"{browser}:Default", "tabs": [tab],
+            })["dispatches"]
+
+        self.assertEqual(poll("Edge"), [])
+        self.assertEqual([d["msg_id"] for d in poll("Chrome")], [message["message_id"]])
+        for room in ("", "shared"):
+            with self.subTest(room=room):
+                b = dict(self.state()["session_bindings"][key], conv_uuid=room)
+                record = dict(tab, conv_uuid=room, last_seen_at=shield._utc_now_iso(), sse_active=True,
+                              has_user_draft=True, ui_error_text="其他宿主异常")
+                for host, provider in (("Edge:Default", "gemini"), ("Chrome:Default", "claude"),
+                                       ("Chrome:Default", "gemini")):
+                    v = shield.evaluate_session_vital_state(key, time.time(), False, b, {},
+                        {"42": dict(record, browser_profile=host, provider=provider)}, [])
+                    matches = host == "Chrome:Default" and provider == "gemini"
+                    self.assertEqual((v["vital_state"] == "LIVE", v["has_user_draft"], bool(v["detected_ui_error"])),
+                                     (matches, matches, matches))
+
+    def test_owner_retention_does_not_extend_live_state(self):
+        seen = "2026-12-01T00:00:00Z"
+        epoch = shield._parse_iso_epoch(seen)
+        b = shield._ensure_binding_entry({"tab_id": "B", "last_reply_tab_id": "A", "conv_uuid": "room"})
+        tabs = {key: {"tab_id": key, "conv_uuid": "room", "browser_profile": b["browser_profile"],
+                      "last_seen_at": seen, "sse_active": True} for key in ("A", "B", "C")}
+        shield._prune_expired_tabs(tabs, {"task": b}, epoch + 60)
+        self.assertEqual(set(tabs), {"A", "B"})
+        v = shield.evaluate_session_vital_state("task", epoch, False, b, {}, tabs, [], now_epoch=epoch + 60)
+        self.assertEqual(v["vital_state"], "UNKNOWN")
+        shield._prune_expired_tabs(tabs, {"task": b}, epoch + 61)
+        self.assertEqual(tabs, {})
+
+    def test_delayed_direct_room_after_ack_routes_followup_once(self):
+        created = self.action("create_task", provider="gemini", user_text="你好")
+        key, msg_id = created["task_id"], created["message_id"]
+        room = "gem_delayed_1"
+        tab = {"provider": "gemini", "tab_id": "42", "conv_uuid": "", "page_hints": [],
+               "url": created["handover_url"]}
+
+        def poll(*tabs, host="Chrome:Default"):
+            return shield.handle_web_bridge_poll(str(self.wb), str(self.tasks), {
+                "browser": host.split(":")[0], "browser_profile": host, "tabs": list(tabs),
+            })["dispatches"]
+
+        self.assertEqual([d["msg_id"] for d in poll(tab)], [msg_id])
+        wrong_host = shield.handle_web_bridge_ack_deliver(str(self.wb), {
+            "provider": "gemini", "msg_id": msg_id, "tab_id": "42", "browser_profile": "Edge:Default",
+        })
+        self.assertFalse(wrong_host["ok"])
+        ack = shield.handle_web_bridge_ack_deliver(str(self.wb), {
+            "provider": "gemini", "msg_id": msg_id, "conv_uuid": "", "tab_id": "42",
+        })
+        self.assertTrue(ack["ok"])
+        self.config("__new_task__", provider="gemini", conv_uuid="unrelated")
+        followup = self.action("enqueue_message", session_key=key, user_text="继续")
+        self.assertFalse(followup["message"]["conv_uuid"])
+        state = self.state()
+        queued = next(m for m in state["queue"] if m["id"] == followup["message_id"])
+        queued["created_at"] = "2020-01-01T00:00:00Z"
+        state["queue"].append({"id": "other_claim", "session_key": "other", "provider": "gemini", "status": "claimed",
+                               "claimed_at": shield._utc_now_iso(), "claimed_tab_id": "42", "claimed_tab_profile": "Edge:Default"})
+        shield._save_web_bridge_state(str(self.wb), state)
+        self.assertEqual(poll(), [])  # The 20s fallback must not convert a follow-up on a confirmed tab.
+        self.assertEqual(next(m["mode"] for m in self.state()["queue"] if m["id"] == followup["message_id"]),
+                         "custom_message")
+        tab.update(url="https://gemini.google.com/u/1/app", last_reply_preview="正在回复", last_reply_turn_seq=1)
+        self.assertEqual(poll(tab), [])
+        unrelated = dict(tab, tab_id="43", conv_uuid="unrelated", title=created["message"]["title"])
+        self.assertEqual(poll(unrelated), [])
+        for host in ("Edge:Default", "Chrome:Profile 1"):
+            with self.subTest(host=host):
+                foreign = dict(tab, page_hints=[key], last_reply_preview="其他窗口", last_reply_turn_seq=5)
+                self.assertEqual(poll(foreign, host=host), [])
+                self.assertEqual(poll(dict(foreign, conv_uuid="foreign_room"), host=host), [])
+                b = self.state()["session_bindings"][key]
+                self.assertEqual((b["conv_uuid"], b["last_reply_preview"], b["tab_host_profile"], b["last_reply_tab_id"]),
+                                 ("", "正在回复", "Chrome:Default", "chrome:default#42"))
+        tab.update(url=f"https://gemini.google.com/u/1/app/{room}", conv_uuid=room, title="延迟导航",
+                   last_reply_preview="已收到")
+        self.assertEqual([(d["msg_id"], d["tab_id"], d["conv_uuid"]) for d in poll(unrelated, tab)],
+                         [(followup["message_id"], "42", room)])
+        self.assertEqual(poll(tab), [])
+        # A same-room poll from a different host with the same local ID is still a sibling, not the owner.
+        self.assertEqual(poll(dict(tab, last_reply_preview="旧回复", last_reply_turn_seq=6), host="Edge:Default"), [])
+        b = self.state()["session_bindings"][key]
+        self.assertEqual((b["conv_uuid"], b["last_reply_preview"], b["project_prefix"], b["title"]),
+                         (room, "已收到", "https://gemini.google.com/u/1/app", "延迟导航"))
+
+    def test_ack_on_new_tab_allows_its_first_lower_sequence_reply(self):
+        wb = shield._default_web_bridge_state()
+        key, now = "tsk_ack", shield._utc_now_iso()
+        wb["session_bindings"][key] = shield._ensure_binding_entry({
+            "provider": "gemini", "conv_uuid": "room", "tab_id": "A",
+            "last_reply_preview": "第五轮", "last_reply_turn_seq": 5, "last_reply_tab_id": "A",
+        })
+        tab = {"provider": "gemini", "conv_uuid": "room"}
+        # B has not polled its room yet; its receipt outranks A's page hints.
+        shield._update_tab_and_bindings(wb, dict(tab, tab_id="A"), "Chrome", "Chrome:Default", {}, now)
+        wb["queue"].append({"id": "msg_new", "provider": "gemini", "session_key": key, "status": "claimed",
+                            "claimed_tab_id": "B", "browser_profile": "Chrome:Default"})
+        shield._save_web_bridge_state(str(self.wb), wb)
+        self.assertTrue(shield.handle_web_bridge_ack_deliver(str(self.wb), dict(tab, msg_id="msg_new", tab_id="B"))["ok"])
+        wb = self.state()
+        self.assertEqual(wb["session_bindings"][key]["last_reply_tab_id"], "")
+        for tid, text, seq in (("A", "滞后回复", 6), ("B", "本页首条", 1)):
+            shield._update_tab_and_bindings(wb, dict(tab, tab_id=tid, page_hints=[key], last_reply_preview=text, last_reply_turn_seq=seq),
+                                            "Chrome", "Chrome:Default", {}, now)
+            self.assertEqual(wb["session_bindings"][key]["last_reply_preview"], "第五轮" if tid == "A" else text)
+        self.assertEqual(wb["session_bindings"][key]["last_reply_tab_id"], "chrome:default#B")
+        # C starts generating and disappears; B's recent ACK still rules out an idle takeover by A.
+        shield._update_tab_and_bindings(wb, dict(tab, tab_id="C", is_generating=True),
+                                        "Chrome", "Chrome:Default", {}, now)
+        del wb["tabs"]["C"]
+        shield._update_tab_and_bindings(wb, dict(tab, tab_id="A", last_reply_preview="另一个标签的旧回复"),
+                                        "Chrome", "Chrome:Default", {}, now)
+        b = wb["session_bindings"][key]
+        self.assertEqual((b["last_reply_tab_id"], b["last_reply_preview"]), ("chrome:default#C", "本页首条"))
+
+    def test_direct_fallback_handovers_preserve_raw_prompt(self):
+        key = "tsk_direct_fallback"
+        for path in ("steer_unavailable", "conv_archived", "missing_room", "cold_start"):
+            for user_text in ("第一行\n第二行", ""):
+                with self.subTest(path=path, user_text=user_text):
+                    state = shield._default_web_bridge_state()
+                    release = path in ("steer_unavailable", "conv_archived")
+                    state["session_bindings"][key] = shield._ensure_binding_entry({
+                        "provider": "gemini", "prompt_mode": "direct", "conv_uuid": "old" if release else "",
+                        "tab_id": "42" if release else "",
+                    })
+                    state["queue"].append({
+                        "id": "msg_fallback", "session_key": key, "mode": "custom_message", "manual_send": True,
+                        "status": "claimed" if release else "pending", "claimed_tab_id": "42" if release else "",
+                        "created_at": "2020-01-01T00:00:00Z" if path == "missing_room" else shield._utc_now_iso(),
+                        "provider": "gemini", "browser": "Chrome", "browser_profile": "Chrome:Default",
+                        "text": user_text, "prompt": user_text, "display_text": "短标题" if user_text else "",
+                    })
+                    shield._save_web_bridge_state(str(self.wb), state)
+                    if release:
+                        ack = shield.handle_web_bridge_release_claim(str(self.wb), {
+                            "msg_id": "msg_fallback", "tab_id": "42", "reason": path,
+                        }, tasks_root=str(self.tasks))
+                        self.assertTrue(ack["ok"])
+                        self.assertFalse(self.state()["session_bindings"][key]["tab_host_profile"])
+                    elif path == "missing_room":
+                        shield.handle_web_bridge_poll(str(self.wb), str(self.tasks), {"browser": "Chrome", "tabs": []})
+                    else:
+                        jobs = shield.cold_start_pending_hosts(str(self.wb), tasks_root=str(self.tasks),
+                                                              launch_fn=lambda *args, **kwargs: True)
+                        self.assertEqual(len(jobs), 1)
+                    msg = self.state()["queue"][0]
+                    raw = user_text or "请继续"
+                    self.assertEqual((msg["mode"], msg["prompt"], msg["text"]), ("new_window_handover", raw, raw))
+
+    def test_guardian_direct_handovers_never_inject_task_contract(self):
+        key = "tsk_direct_guardian"
+        snap = {"sessions": [{"SessionKey": key, "CommandCount": 0, "VitalState": "STOPPED",
+                              "IsStalled": True, "HasLoadError": True}]}
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                state = shield._default_web_bridge_state()
+                state["session_bindings"][key] = shield._ensure_binding_entry({
+                    "provider": "gemini", "prompt_mode": "direct", "auto_resend_enabled": True, "conv_uuid": "room",
+                })
+                if pending:
+                    state["queue"].append({"id": "wake", "session_key": key, "status": "pending",
+                                           "mode": "in_place_wakeup", "is_auto_wakeup": True})
+                shield._save_web_bridge_state(str(self.wb), state)
+                with patch.object(shield, "build_studio_snapshot", return_value=snap), patch.object(shield, "_run_host_maintenance"):
+                    result = shield.run_guardian_tick(str(self.data), str(self.tasks), str(self.wb))
+                self.assertEqual([a["action"] for a in result["actions"]],
+                                 ["upgraded_to_handover" if pending else "new_window_handover"])
+                msg = self.state()["queue"][0]
+                self.assertEqual((msg["mode"], msg["prompt"], msg["text"]), ("new_window_handover", "请继续", "请继续"))
+
+    def test_direct_idle_before_and_after_reply_does_not_mask_new_error(self):
+        key = shield.mint_app_task(str(self.tasks), "简短回复", prompt_mode="direct")["id"]
+        self.config(key, provider="gemini", prompt_mode="direct", auto_resend_enabled=False, conv_uuid="room")
+        tab = {"provider": "gemini", "tab_id": "B", "conv_uuid": "room"}
+
+        def card():
+            shield.handle_web_bridge_poll(str(self.wb), str(self.tasks), {"tabs": [tab]})
+            snap = shield.build_studio_snapshot(str(self.data), str(self.tasks), str(self.wb))
+            return next(c for c in snap["sessions"] if c["SessionKey"] == key)
+
+        for preview in ("", "上一轮回复"):
+            tab.update(last_reply_preview=preview, last_reply_turn_seq=1)
+            c = card()
+            self.assertEqual((c["VitalState"], c["VitalSubstate"], c["SilenceCountdownSec"], c["IsStalled"]),
+                             ("STOPPED", "CONFIRMED_STOPPED", 0, False))
+        for error in ({"ui_error_text": "页面出错"}, {"has_load_error": True}, {"stream_incomplete": True}):
+            with self.subTest(error=error):
+                tab.update(error)
+                c = card()
+                self.assertEqual(c["WebLastReplyPreview"], "上一轮回复")
+                for field in ("StatusBadge", "HumanDiagnosis", "VitalHintText"):
+                    self.assertNotIn("网页已回复，等待下一条指令。", c[field])
+                self.assertTrue(c["DetectedUiError"] or c["HasLoadError"])
+                if "ui_error_text" in error:
+                    self.assertEqual(c["DetectedUiError"], error["ui_error_text"])
+                tab.pop(next(iter(error)))
+
+    def test_cross_provider_routing_respects_explicit_target_mode(self):
+        for action in ("set_task_composer_config", "bind_session", "bind_browser"):
+            for explicit in (False, True):
+                with self.subTest(action=action, explicit=explicit):
+                    key = f"tsk_{action}_{explicit}"
+                    self.config(key, provider="chatgpt", conv_uuid="previous_room", target_mode="follow_window")
+                    fields = {"target_mode": "follow_window"} if explicit else {}
+                    self.action(action, session_key=key, provider="gemini", **fields)
+                    b = self.state()["session_bindings"][key]
+                    self.assertEqual(b["conv_uuid"], "")
+                    self.assertEqual(b["target_mode"], "follow_window" if explicit else "new_window")
+
+    def test_dispatch_default_modes_and_explicit_overrides(self):
+        msg = "第一段\n\n第二段"
+        for provider, fields, direct in (
+            ("chatgpt", {}, False),
+            ("claude", {}, False),
+            ("gemini", {}, True),
+            ("gemini", {"prompt_mode": "direct"}, True),
+            ("gemini", {"prompt_mode": "direct", "auto_resend_enabled": True}, True),
+            ("gemini", {"prompt_mode": "mcp_task"}, False),
+        ):
+            with self.subTest(provider=provider, fields=fields):
+                res = self.action("create_task", provider=provider, user_text=msg, **fields)
+                key = res["task_id"]
+                doc = json.loads((self.tasks / f"{key}.json").read_text(encoding="utf-8"))
+                state = self.state()
+                b = state["session_bindings"][key]
+                self.assertEqual(b["prompt_mode"], "direct" if direct else "mcp_task")
+                if direct:
+                    self.assertEqual(res["message"]["text"], msg)
+                    self.assertEqual(doc["prompt_mode"], "direct")
+                    self.assertIs(doc["waiting_cloud_steps"], False)
+                    self.assertEqual(doc["steps"], [])
+                    self.assertEqual(doc["summary"], "已直发指令至网页端，等待网页回复。")
+                    self.assertEqual([event["type"] for event in doc["events"]], ["created"])
+                    auto = fields.get("auto_resend_enabled", False)
+                    self.assertIs(b["auto_resend_enabled"], auto)
+                    self.assertIs(state["breakers"][key]["auto_enabled"], auto)
+                else:
+                    self.assertIn("【本机已立项任务契约", res["message"]["text"])
+                    self.assertTrue(doc["waiting_cloud_steps"])
+                    self.assertTrue(doc["steps"])
+
+    def test_launchpad_memory_prefix_clear_and_handover(self):
+        launch = "__new_task__"
+        gem = "https://gemini.google.com/gem/my-gem"
+        self.config(launch, provider="gemini", project_prefix="/u/1/app", prompt_mode="mcp_task")
+        first = self.action("create_task", provider="gemini", user_text="按账号发送")
+        self.assertEqual(first["handover_url"].split("?")[0], "https://gemini.google.com/u/1/app")
+        self.config(launch, project_prefix=gem + "/old_room?hl=es")
+        self.config(launch, provider="chatgpt")
+        self.assertNotEqual(self.state()["session_bindings"][launch]["project_prefix"], gem)
+        self.config(launch, provider="gemini")
+        preset = self.state()["session_bindings"][launch]
+        self.assertEqual((preset["project_prefix"], preset["prompt_mode"]), (gem, "mcp_task"))
+        inherited = self.action("create_task", provider="gemini", user_text="按预设发送")
+        self.assertEqual(inherited["handover_url"].split("?")[0], gem)
+        self.assertIn("【本机已立项任务契约", inherited["message"]["text"])
+        self.config(launch, project_prefix="", changed_fields=["project_prefix"])
+        cleared = self.state()["session_bindings"][launch]
+        self.assertFalse(cleared["project_prefix"])
+        self.assertFalse(cleared["project_prefix_by_provider"].get("gemini"))
+        fresh = self.action("create_task", provider="gemini", user_text="使用默认入口", prompt_mode="direct")
+        self.assertEqual(fresh["handover_url"].split("?")[0], "https://gemini.google.com/app")
+        key = fresh["task_id"]
+        self.action("bind_session", session_key=key, conv_uuid="new_room")
+        state = self.state()
+        next(m for m in state["queue"] if m["id"] == fresh["message_id"])["status"] = "delivered"
+        shield._save_web_bridge_state(str(self.wb), state)
+        self.config(key, project_prefix="/u/1/gem/my-gem")
+        handover = self.action("enqueue_message", session_key=key, mode="new_window_handover", user_text="继续上一条")
+        self.assertEqual(handover["handover_url"].split("?")[0], "https://gemini.google.com/u/1/gem/my-gem")
+        self.assertEqual(handover["message"]["text"], "继续上一条")
+
+    def test_poll_summary_persists_updates_snapshot_and_avoids_stall(self):
+        doc = shield.mint_app_task(str(self.tasks), "简短回复", now_iso="2020-01-01T00:00:00Z", prompt_mode="direct")
+        key = doc["id"]
+        self.config(key, provider="gemini", prompt_mode="direct", auto_resend_enabled=False,
+                    project_prefix="/u/1/app", conv_uuid="room_701")
+        self.action("set_auto_wakeup", session_key=key, enabled=False)
+        tab = {"provider": "gemini", "tab_id": "701", "url": "https://gemini.google.com/u/1/app/room_701",
+               "conv_uuid": "room_701", "state_known": True, "turn_seq": 3}
+
+        def poll():
+            shield.handle_web_bridge_poll(str(self.wb), str(self.tasks), {
+                "browser": "Chrome", "browser_profile": "Chrome:Default", "tabs": [tab]
+            })
+
+        poll()
+        before = self.state()
+        paths = (str(self.data), str(self.tasks), str(self.wb))
+        before_rev = shield.build_studio_snapshot(*paths)["rev"]
+        reply = "第一段\n第二段"
+        tab.update(last_reply_preview=reply, last_reply_turn_seq=3)
+        poll()
+        after = self.state()
+        rec = after["tabs"]["701"]
+        binding = after["session_bindings"][key]
+        for record in (rec, binding):
+            self.assertEqual((record["last_reply_preview"], record["last_reply_turn_seq"]), (reply, 3))
+        self.assertTrue(binding["last_reply_at"])
+        now = time.time()
+        for fn in (shield._compute_wb_substantive_sig, lambda s: shield._compute_wb_logical_sig(s, now)):
+            self.assertNotEqual(fn(before), fn(after))
+            for collection, idx in (("tabs", "701"), ("session_bindings", key)):
+                for field, value in (("last_reply_preview", "仅修正文字"), ("last_reply_turn_seq", 4)):
+                    altered = copy.deepcopy(after)
+                    altered[collection][idx][field] = value
+                    self.assertNotEqual(fn(after), fn(altered), (collection, field))
+        snap = shield.build_studio_snapshot(*paths, since_sig=before_rev)
+        self.assertNotEqual(snap["rev"], before_rev)
+        card = next(c for c in snap["sessions"] if c["SessionKey"] == key)
+        self.assertEqual((card["PromptMode"], card["ProjectPrefix"]), ("direct", "https://gemini.google.com/u/1/app"))
+        self.assertEqual((card["WebLastReplyPreview"], card["WebLastReplyTurnSeq"], card["WebLastReplyAt"]),
+                         (reply, 3, binding["last_reply_at"]))
+        self.assertEqual(card["Milestones"], [])
+        self.assertEqual(card["VitalState"], "STOPPED")
+        self.assertFalse(card["IsStalled"])
+        self.assertFalse(card["StallAlertText"])
+        self.assertIn("回复", card["HumanDiagnosis"])
+        self.action("set_auto_wakeup", session_key=key, enabled=True)
+        guarded = next(c for c in shield.build_studio_snapshot(*paths)["sessions"] if c["SessionKey"] == key)
+        self.assertTrue(guarded["IsStalled"], "重新开启自动重发后，超过阈值的直发任务仍应受停顿守护")
+        tab.update(last_reply_preview="", last_reply_turn_seq=0, is_generating=True)
+        poll()
+        self.assertEqual(self.state()["session_bindings"][key]["last_reply_at"], binding["last_reply_at"])
+
+    def test_historical_gemini_binding_keeps_mcp_mode(self):
+        b = shield._ensure_binding_entry({"provider": "gemini", "conv_uuid": "existing_room"})
+        self.assertEqual(b["prompt_mode"], "mcp_task")
+
+    def test_page_hint_summary_is_bounded_and_stays_with_its_provider(self):
+        wb = shield._default_web_bridge_state()
+        key = "tsk_123456789abcdef0"
+        wb["session_bindings"][key] = shield._ensure_binding_entry({"provider": "gemini"})
+        wb["session_bindings"]["other"] = shield._ensure_binding_entry({"provider": "claude", "conv_uuid": "shared"})
+        tab = {"tab_id": "73", "url": "https://gemini.google.com/app/shared", "page_hints": [key],
+               "last_reply_preview": "字" * 648, "last_reply_turn_seq": 4, "turn_seq": 4}
+        shield._update_tab_and_bindings(wb, tab, "Chrome", "Chrome:Default", {}, shield._utc_now_iso())
+        b = wb["session_bindings"][key]
+        self.assertEqual(len(b["last_reply_preview"]), 600)
+        self.assertEqual(b["last_reply_turn_seq"], 4)
+        self.assertEqual(wb["session_bindings"]["other"]["last_reply_preview"], "")
+
+    def test_offline_bridge_suite(self):
+        proc = subprocess.run(["node", "tests/test_gemini_bridge_hardening.cjs"], cwd=REPO_ROOT,
+                              capture_output=True, text=True, encoding="utf-8", timeout=25)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

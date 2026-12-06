@@ -75,6 +75,15 @@ function resolveStatusCapsuleMeta(card: StudioSessionCard): {
   }
 
   const sub = (card.VitalSubstate || '').trim().toUpperCase();
+  if (card.HasLoadError || card.DetectedUiError) {
+    return { tone: 'amber', dotColor: '#D97706',
+      text: card.VitalHintText || card.DetectedUiError || '网页出现异常，请检查网页端' };
+  }
+  if (card.PromptMode === 'direct' && !autoOn && card.VitalState === 'STOPPED' &&
+      sub !== 'NETWORK_HOLD' && sub !== 'DUAL_STREAM') {
+    return { tone: 'neutral', dotColor: '#64748B',
+      text: card.WebLastReplyPreview ? '网页已回复，等待下一条指令。' : '已直发指令至网页端，等待回复…' };
+  }
   if (sub === 'PSEUDO_STOPPED') {
     return {
       tone: 'blue',
@@ -189,8 +198,10 @@ export function TaskPane({
   const [launchpadTarget, setLaunchpadTarget] = useState<{
     provider: PlatformId;
     carrier: string;
+    projectPrefix: string;
   }>({
     provider: 'chatgpt',
+    projectPrefix: '',
     carrier: infra.engineConfig?.DefaultBrowserProfile || 'Desktop:ChatGPT',
   });
 
@@ -263,18 +274,18 @@ export function TaskPane({
   };
 
   const handleTargetSelectionChange = useCallback(
-    (provider: PlatformId, carrier: string) => {
+    (provider: PlatformId, carrier: string, projectPrefix: string) => {
       setLaunchpadTarget((prev) =>
-        prev.provider === provider && prev.carrier === carrier
+        prev.provider === provider && prev.carrier === carrier && prev.projectPrefix === projectPrefix
           ? prev
-          : { provider, carrier }
+          : { provider, carrier, projectPrefix }
       );
     },
     []
   );
 
   const handleOpenHostHome = async () => {
-    const url = PLATFORM_HOME_URLS[launchpadTarget.provider] || PLATFORM_HOME_URLS.chatgpt;
+    const url = (launchpadTarget.provider === 'gemini' && launchpadTarget.projectPrefix) || PLATFORM_HOME_URLS[launchpadTarget.provider];
     const platTitle = formatProviderBadge(launchpadTarget.provider);
     const carrierLabel = formatShortCarrier(launchpadTarget.carrier);
     try {
@@ -1014,7 +1025,9 @@ export function TaskPane({
               <span>
                 {totalSteps > 0
                   ? `已完成 ${completedSteps} / ${totalSteps} 步 (${progressPct}%)`
-                  : card.StepCountText || `已执行 ${card.CommandCount || 0} 次命令`}
+                  : card.PromptMode === 'direct'
+                    ? (card.WebLastReplyPreview ? '直发对话 · 已收到网页回复' : '直发对话 · 等待回复')
+                    : card.StepCountText || `已执行 ${card.CommandCount || 0} 次命令`}
               </span>
             </div>
 
@@ -1031,12 +1044,22 @@ export function TaskPane({
 
           {/* Chronological Milestones with >3 Folding & Inline `原文` Toggle */}
           {milestones.length === 0 ? (
+            card.WebLastReplyPreview ? (
+              <article className="milestone-empty-card web-reply-card">
+                <strong>网页最新回复摘要</strong>
+                <small>{formatProviderBadge(card.Provider)} · 网页最新回复
+                  {card.WebLastReplyAt && <time dateTime={card.WebLastReplyAt}> · {new Date(card.WebLastReplyAt).toLocaleString()}</time>}
+                </small>
+                <p>{card.WebLastReplyPreview}</p>
+              </article>
+            ) : (
             <div className="milestone-empty-card">
-              {card.HumanDiagnosis ||
+              {card.PromptMode === 'direct' ? '已直发指令至网页端，等待回复…' : card.HumanDiagnosis ||
                 card.LatestSummary ||
                 card.ActionText ||
                 '已建立任务账本，正在等待模型回传首条阶段进展…'}
             </div>
+            )
           ) : (
             <div>
               {olderCount > 0 && (

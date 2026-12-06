@@ -321,8 +321,8 @@ class SpecV46SeamTests(unittest.TestCase):
         card = next(s for s in snap["sessions"] if s["SessionKey"] == task_id)
         self.assertTrue(card["IsCompleted"])
         self.assertEqual(card["ProgressPercent"], 100)
-        s2_ui = next(st for st in card["Steps"] if st["Id"] == "s2")
-        self.assertEqual(s2_ui["Status"], "quarantined")
+        s2_ui = next(st for st in card["Steps"] if st["id"] == "s2")
+        self.assertEqual(s2_ui["status"], "quarantined")
         self.assertIn("已隔离", s2_ui["StatusLabel"])
 
         # Simulate elapsed time > stall threshold -> guardian must NOT send any wakeup on a completed task

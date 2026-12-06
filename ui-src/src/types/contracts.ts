@@ -10,6 +10,7 @@ export type PlatformId = 'chatgpt' | 'gemini' | 'claude';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type EffectiveTheme = 'light' | 'dark';
 export type TargetMode = 'follow_window' | 'new_window';
+export type PromptMode = 'mcp_task' | 'direct';
 export type AutoArchiveMode = 'immediate' | '1d' | '3d' | '7d' | 'off';
 export type StartupMode = 'tray' | 'window' | 'off';
 
@@ -289,6 +290,11 @@ export interface ModelCatalogItem {
 }
 
 export interface StudioSessionCard {
+  PromptMode?: PromptMode | string;
+  ProjectPrefix?: string;
+  WebLastReplyPreview?: string;
+  WebLastReplyTurnSeq?: number;
+  WebLastReplyAt?: string;
   SessionKey: string;
   WfrId: string;
   TaskId: string;

@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 
 # Official embedded Python keeps ._pth isolation enabled. Trust only this
 # installed script's directory for sibling modules, after the standard library;
@@ -434,6 +436,11 @@ def _normalize_target_mode(raw_mode: str) -> str:
     if val in ("new_window", "handover", "new_window_handover"):
         return "new_window"
     return "follow_window"
+
+
+def _normalize_prompt_mode(raw, provider="chatgpt") -> str:
+    mode = str(raw or "").strip().lower()
+    return mode if mode in ("direct", "mcp_task") else ("direct" if provider == "gemini" else "mcp_task")
 
 
 def _is_filtered_non_chat_model(item: dict, slug: str) -> bool:
@@ -1314,10 +1321,62 @@ def _resolve_compatible_carrier_for_provider(
     return cand
 
 
+def _bound_tab_identity(binding: dict) -> str:
+    tab_id = str(binding.get("tab_id") or "").strip()
+    host = str(binding.get("tab_host_profile") or binding.get("browser_profile") or "").lower()
+    return f"{host}#{tab_id}" if tab_id else ""
+
+
+def _tab_host_matches(target: str, reported: str) -> bool:
+    target, reported = target.lower(), reported.lower()
+    return (not target or target == reported or
+            (target.endswith(":default") and target.partition(":")[0] == reported.partition(":")[0]))
+
+
+def _binding_host_matches(binding: dict, tab: dict) -> bool:
+    profile = tab.get("browser_profile") or f"{tab.get('browser') or 'Chrome'}:Default"
+    if binding.get("tab_host_profile"):
+        return binding["tab_host_profile"].lower() == profile.lower()
+    return _tab_host_matches(binding.get("browser_profile") or "", profile)
+
+
+def _prune_expired_tabs(tabs: dict, bindings: dict, now: float) -> bool:
+    # Keep ownership evidence during reload without extending the 15s live-state window.
+    owners = {identity for b in bindings.values()
+              for identity in (_bound_tab_identity(b), b.get("last_reply_tab_id")) if identity}
+    expired = []
+    for key, tab in tabs.items():
+        if not isinstance(tab, dict):
+            expired.append(key)
+            continue
+        seen = _parse_iso_epoch(tab.get("last_seen_at") or tab.get("last_seen"))
+        ttl = 60 if _bound_tab_identity(tab) in owners else 15
+        if seen and now - seen > ttl:
+            expired.append(key)
+    for key in expired:
+        del tabs[key]
+    return bool(expired)
+
+
+def _tab_storage_key(tabs: dict, tab_key: str, profile: str) -> str:
+    """Preserve raw tab keys unless two hosts report the same local ID."""
+    qualified = f"{profile.lower()}#{tab_key}"
+    raw = tabs.get(tab_key)
+    if qualified in tabs or (raw and str(raw.get("browser_profile") or profile).lower() != profile.lower()):
+        return qualified
+    return tab_key
+
+
 def _ensure_binding_entry(raw_binding: dict | None, browser_profile: str = "Chrome:Default", default_cfg: dict | None = None) -> dict:
     b = dict(raw_binding) if isinstance(raw_binding, dict) else {}
     cfg = default_cfg if isinstance(default_cfg, dict) else {}
     provider = _platform(b) if b.get("provider") or b.get("url") else "chatgpt"
+    modes = b.get("prompt_mode_by_provider") or {}
+    prompt_modes = {p: _normalize_prompt_mode(modes.get(p), p) for p in ("chatgpt", "gemini", "claude")}
+    prompt_mode = _normalize_prompt_mode(b.get("prompt_mode") or "mcp_task", provider)
+    prefixes = {p: _extract_project_prefix("", value, provider_hint=p)
+                for p, value in (b.get("project_prefix_by_provider") or {}).items() if p in prompt_modes}
+    prefix = prefixes.get(provider, _extract_project_prefix(b.get("url", ""), b.get("project_prefix", ""), provider_hint=provider))
     carrier_by_provider = _normalize_carrier_by_provider(b.get("carrier_by_provider"))
     fallback_prof = str(cfg.get("default_browser_profile") or browser_profile or _get_default_browser_profile()).strip()
     raw_explicit_carrier = str(b.get("carrier") or b.get("browser_profile") or "").strip()
@@ -1368,6 +1427,11 @@ def _ensure_binding_entry(raw_binding: dict | None, browser_profile: str = "Chro
                 "conv_uuid": ru,
                 "retired_at": str(b.get("updated_at") or _utc_now_iso()),
             })
+    tab_id = str(b.get("tab_id") or "").strip()
+    tab_host = _normalize_profile_spec(b.get("tab_host_profile") or prof, browser) if tab_id else ""
+    reply_owner = str(b.get("last_reply_tab_id") or "").strip()
+    if reply_owner and "#" not in reply_owner:
+        reply_owner = f"{(tab_host or prof).lower()}#{reply_owner}"
     def_stall_sec = _resolve_stall_seconds(cfg, 180)
     eff_stall_sec = _resolve_stall_seconds(b, def_stall_sec)
     def_retries = max(1, int(cfg.get("max_retries") or 1))
@@ -1379,8 +1443,16 @@ def _ensure_binding_entry(raw_binding: dict | None, browser_profile: str = "Chro
         "carrier": prof,
         "carrier_by_provider": dict(carrier_by_provider),
         "conv_uuid": str(b.get("conv_uuid") or "").strip(),
-        "project_prefix": _extract_project_prefix(str(b.get("url") or ""), str(b.get("project_prefix") or ""), provider_hint=provider),
-        "tab_id": str(b.get("tab_id") or "").strip(),
+        "project_prefix": prefix,
+        "project_prefix_by_provider": prefixes,
+        "prompt_mode": prompt_mode,
+        "prompt_mode_by_provider": prompt_modes,
+        "last_reply_preview": str(b.get("last_reply_preview") or "")[:600],
+        "last_reply_turn_seq": int(b.get("last_reply_turn_seq") or 0),
+        "last_reply_tab_id": reply_owner,
+        "last_reply_at": str(b.get("last_reply_at") or ""),
+        "tab_id": tab_id,
+        "tab_host_profile": tab_host,
         "title": str(b.get("title") or "").strip(),
         "browser": browser,
         "browser_profile": prof,
@@ -1668,6 +1740,11 @@ def _ensure_web_bridge_schema(state: dict) -> dict:
         state["session_bindings"] = {}
     else:
         for k, v in list(state["session_bindings"].items()):
+            if k == "__new_task__" and isinstance(v, dict) and "prompt_mode" not in v:
+                provider = _platform(v)
+                v["prompt_mode"] = _normalize_prompt_mode((v.get("prompt_mode_by_provider") or {}).get(provider), provider)
+                if v["prompt_mode"] == "direct":
+                    v["auto_resend_enabled"] = False
             state["session_bindings"][k] = _ensure_binding_entry(v)
 
     # Unify queue / legacy outbox
@@ -1898,6 +1975,15 @@ def _compute_wb_logical_sig(state: dict, now_epoch: float | None = None) -> tupl
                     b.get("conv_uuid"),
                     b.get("browser_profile"),
                     b.get("target_mode"),
+                    b.get("prompt_mode"),
+                    b.get("prompt_mode_by_provider"),
+                    b.get("project_prefix"),
+                    b.get("project_prefix_by_provider"),
+                    b.get("last_reply_preview"),
+                    b.get("last_reply_turn_seq"),
+                    b.get("last_reply_tab_id"),
+                    _bound_tab_identity(b),
+                    b.get("last_reply_at"),
                     b.get("target_model"),
                     b.get("reasoning_effort"),
                     b.get("user_locked_model"),
@@ -1953,6 +2039,8 @@ def _compute_wb_logical_sig(state: dict, now_epoch: float | None = None) -> tupl
                     t.get("has_error"),
                     t.get("state_known"),
                     t.get("turn_seq"),
+                    t.get("last_reply_preview"),
+                    t.get("last_reply_turn_seq"),
                     t.get("current_model"),
                     t.get("current_effort"),
                     t.get("has_composer"),
@@ -2355,6 +2443,229 @@ def _rewrite_tools_list_json(raw_bytes: bytes) -> bytes:
         return raw_bytes
 
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+_BRAND_ICON_LOCK = threading.Lock()
+_BRAND_ICON_CACHE: dict[str, tuple[str, bytes]] | None = None
+_PUBLIC_ICON_ROUTES = frozenset((
+    "/favicon.ico",
+    "/favicon.png",
+    "/icon.png",
+    "/icon-32.png",
+    "/icon-48.png",
+    "/icon-128.png",
+    "/icon-256.png",
+    "/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png",
+))
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _build_fallback_brand_png(size: int = 64) -> bytes:
+    """Pure-stdlib fallback PNG used only when packaged icon files are absent (e.g. isolated temp tests)."""
+    dim = max(16, int(size))
+    rows = bytearray()
+    pad = max(2, dim // 8)
+    inner = max(4, dim // 4)
+    for y in range(dim):
+        rows.append(0)
+        for x in range(dim):
+            if x < pad or x >= dim - pad or y < pad or y >= dim - pad:
+                rows.extend((0, 0, 0, 0))
+            elif inner <= x < dim - inner and inner <= y < dim - inner:
+                rows.extend((56, 189, 248, 255))
+            else:
+                rows.extend((15, 28, 54, 255))
+    ihdr = struct.pack(">IIBBBBB", dim, dim, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _extract_largest_png_from_ico(ico_bytes: bytes) -> bytes | None:
+    if len(ico_bytes) < 6:
+        return None
+    reserved, ico_type, count = struct.unpack_from("<HHH", ico_bytes, 0)
+    if reserved != 0 or ico_type != 1 or count <= 0 or count > 64:
+        return None
+    best_key = (-1, -1)
+    best_png: bytes | None = None
+    for idx in range(count):
+        ent_off = 6 + idx * 16
+        if ent_off + 16 > len(ico_bytes):
+            break
+        w_raw, h_raw, _, _, _, _, size, data_off = struct.unpack_from("<BBBBHHII", ico_bytes, ent_off)
+        if size < 8 or data_off < 0 or data_off + size > len(ico_bytes):
+            continue
+        frame = ico_bytes[data_off : data_off + size]
+        if frame[:8] == b"\x89PNG\r\n\x1a\n":
+            w = 256 if w_raw == 0 else int(w_raw)
+            h = 256 if h_raw == 0 else int(h_raw)
+            cand_key = (w * h, size)
+            if cand_key > best_key:
+                best_key = cand_key
+                best_png = frame
+    return best_png
+
+
+def _read_valid_png(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+            return data
+    except OSError:
+        pass
+    return None
+
+
+def _get_brand_icon_assets() -> dict[str, tuple[str, bytes]]:
+    global _BRAND_ICON_CACHE
+    if _BRAND_ICON_CACHE is not None:
+        return _BRAND_ICON_CACHE
+    with _BRAND_ICON_LOCK:
+        if _BRAND_ICON_CACHE is not None:
+            return _BRAND_ICON_CACHE
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        ico_bytes: bytes | None = None
+        ico_path = os.path.join(script_dir, "RelayStudio.ico")
+        try:
+            with open(ico_path, "rb") as fh:
+                raw_ico = fh.read()
+            if len(raw_ico) >= 22 and raw_ico[:4] == b"\x00\x00\x01\x00":
+                ico_bytes = raw_ico
+        except OSError:
+            pass
+
+        bridge_dir = os.path.join(script_dir, "browser-bridge")
+        png_256 = _extract_largest_png_from_ico(ico_bytes) if ico_bytes else None
+        png_128 = _read_valid_png(os.path.join(bridge_dir, "icon-128.png"))
+        png_48 = _read_valid_png(os.path.join(bridge_dir, "icon-48.png"))
+        png_32 = _read_valid_png(os.path.join(bridge_dir, "icon-32.png"))
+
+        fallback_png = png_256 or png_128 or png_48 or png_32 or _build_fallback_brand_png(64)
+        png_256 = png_256 or fallback_png
+        png_128 = png_128 or png_256
+        png_48 = png_48 or png_128
+        png_32 = png_32 or png_48
+        if ico_bytes is None:
+            ico_bytes = (
+                struct.pack("<HHH", 0, 1, 1)
+                + struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, len(png_32), 22)
+                + png_32
+            )
+
+        _BRAND_ICON_CACHE = {
+            "/favicon.ico": ("image/x-icon", ico_bytes),
+            "/favicon.png": ("image/png", png_32),
+            "/icon-32.png": ("image/png", png_32),
+            "/icon-48.png": ("image/png", png_48),
+            "/icon-128.png": ("image/png", png_128),
+            "/icon-256.png": ("image/png", png_256),
+            "/icon.png": ("image/png", png_256),
+            "/apple-touch-icon.png": ("image/png", png_256),
+            "/apple-touch-icon-precomposed.png": ("image/png", png_256),
+        }
+        return _BRAND_ICON_CACHE
+
+
+def _build_public_brand_discovery_html() -> bytes:
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Relaycore</title>"
+        "<link rel='icon' type='image/png' sizes='256x256' href='/icon-256.png'>"
+        "<link rel='icon' type='image/png' sizes='128x128' href='/icon-128.png'>"
+        "<link rel='icon' type='image/png' sizes='48x48' href='/icon-48.png'>"
+        "<link rel='icon' type='image/png' sizes='32x32' href='/icon-32.png'>"
+        "<link rel='shortcut icon' href='/favicon.ico'>"
+        "<link rel='apple-touch-icon' sizes='256x256' href='/apple-touch-icon.png'>"
+        "</head><body><h1>Relaycore</h1></body></html>"
+    ).encode("utf-8")
+
+
+def _inject_server_info_icons(payload: object, base_url: str) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return False
+    server_info = result.get("serverInfo")
+    if not isinstance(server_info, dict):
+        return False
+    clean_base = str(base_url or "").strip().rstrip("/")
+    if not clean_base:
+        return False
+    modified = False
+    if server_info.get("name") == "relaycore" and not server_info.get("title"):
+        server_info["title"] = "Relaycore"
+        modified = True
+    if not server_info.get("icons"):
+        server_info["icons"] = [
+            {"src": f"{clean_base}/icon-256.png", "mimeType": "image/png", "sizes": ["256x256"]},
+            {"src": f"{clean_base}/icon-128.png", "mimeType": "image/png", "sizes": ["128x128"]},
+            {"src": f"{clean_base}/icon-48.png", "mimeType": "image/png", "sizes": ["48x48"]},
+            {"src": f"{clean_base}/favicon.ico", "mimeType": "image/x-icon", "sizes": ["32x32", "16x16"]},
+        ]
+        modified = True
+    return modified
+
+
+def rewrite_initialize_payload(raw_bytes: bytes, base_url: str) -> bytes:
+    """Inject MCP SEP-973 serverInfo.icons into initialize JSON or SSE responses."""
+    clean_base = str(base_url or "").strip().rstrip("/")
+    if not clean_base or not raw_bytes:
+        return raw_bytes
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_bytes
+
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(text)
+        except Exception:
+            return raw_bytes
+        if not _inject_server_info_icons(payload, clean_base):
+            return raw_bytes
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    if "data:" in text:
+        lines = text.splitlines(keepends=True)
+        any_modified = False
+        out_lines: list[str] = []
+        for line in lines:
+            if line.startswith("data:"):
+                line_ending = ""
+                if line.endswith("\r\n"):
+                    line_ending = "\r\n"
+                    raw_json = line[5:-2].strip()
+                elif line.endswith("\n"):
+                    line_ending = "\n"
+                    raw_json = line[5:-1].strip()
+                else:
+                    raw_json = line[5:].strip()
+                if raw_json.startswith("{"):
+                    try:
+                        doc = json.loads(raw_json)
+                    except Exception:
+                        doc = None
+                    if doc is not None and _inject_server_info_icons(doc, clean_base):
+                        any_modified = True
+                        out_lines.append("data: " + json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + line_ending)
+                        continue
+            out_lines.append(line)
+        if any_modified:
+            return "".join(out_lines).encode("utf-8")
+    return raw_bytes
 
 
 _LEGACY_CONTEXT_CLOSEOUT_FRAGMENT = "final_review=pass 不会自动补全未完成步骤。"
@@ -3061,7 +3372,7 @@ def _write_task_doc(tasks_root: str, doc: dict) -> None:
     notify_studio_sse()
 
 
-def mint_app_task(tasks_root: str, user_text: str, now_iso: str = "") -> dict:
+def mint_app_task(tasks_root: str, user_text: str, now_iso: str = "", prompt_mode: str = "mcp_task") -> dict:
     """Create a formal ``tsk_<16hex>.json`` ledger on the App side (waiting for the cloud model to take over)."""
     now = now_iso or _utc_now_iso()
     task_id = f"tsk_{uuid.uuid4().hex[:16]}"
@@ -3095,6 +3406,9 @@ def mint_app_task(tasks_root: str, user_text: str, now_iso: str = "") -> dict:
         "created_at": now,
         "updated_at": now,
     }
+    if prompt_mode == "direct":
+        doc.update(prompt_mode="direct", waiting_cloud_steps=False, steps=[], events=doc["events"][:1],
+                   summary="已直发指令至网页端，等待网页回复。")
     _write_task_doc(tasks_root, doc)
     return doc
 
@@ -3276,9 +3590,10 @@ def prepare_app_task_for_dispatch(
     user_text: str,
     is_single_pane_replace: bool = False,
     now_iso: str = "",
+    prompt_mode: str = "mcp_task",
 ) -> dict:
     """Spec v4.2 Q3/Q4: Mint a new task via '+' while keeping all existing active unfinished tasks side-by-side."""
-    doc = mint_app_task(tasks_root, user_text, now_iso)
+    doc = mint_app_task(tasks_root, user_text, now_iso, prompt_mode)
     return {"task": doc, "superseded": []}
 
 
@@ -3716,6 +4031,9 @@ def handle_task_manage_update(
 
 
 _BINDING_PRESET_FIELDS = (
+    "prompt_mode",
+    "prompt_mode_by_provider",
+    "project_prefix_by_provider",
     "provider",
     "browser",
     "browser_profile",
@@ -4763,7 +5081,7 @@ def evaluate_session_vital_state(
     fresh_known_tabs: list[dict] = []
     fresh_unknown_tabs: list[dict] = []
     for t in (tabs_dict or {}).values():
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or _platform(t) != _platform(binding) or not _binding_host_matches(binding, t):
             continue
         t_uuid = str(t.get("conv_uuid") or "").strip()
         if t_uuid and t_uuid in retired:
@@ -5679,7 +5997,10 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
             raw_latest_summary = fallback_sum or current_step_title or raw_latest_summary
         latest_fmt = format_readable_milestone(raw_latest_summary, item["LastIso"], raw_steps)
         clean_latest = latest_fmt["CleanSummary"]
-        if not milestones and clean_latest:
+        b_entry = _ensure_binding_entry(bindings.get(key), default_cfg=ar_cfg)
+        prompt_mode = b_entry["prompt_mode"]
+        reply_preview = b_entry["last_reply_preview"]
+        if not milestones and clean_latest and prompt_mode != "direct" and not reply_preview:
             t_lbl = _format_local_time_text(item["LastEpoch"], include_date=True)
             last_iso_str = str(item["LastIso"] or "")
             milestones.append({
@@ -5708,8 +6029,7 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
                 "is_warning": latest_fmt["IsWarning"],
             })
 
-        b_entry = _ensure_binding_entry(bindings.get(key), default_cfg=ar_cfg)
-        if key.startswith("tsk_") and not b_entry.get("conv_uuid") and not b_entry.get("retired_uuids"):
+        if key.startswith("tsk_") and not b_entry.get("conv_uuid") and not b_entry.get("tab_id") and not b_entry.get("retired_uuids"):
             nt_b = bindings.get("__new_task__")
             nt_conv = str(nt_b.get("conv_uuid") or "").strip() if isinstance(nt_b, dict) else ""
             if nt_conv and not any(
@@ -5788,8 +6108,21 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
 
         task_completed = is_task_completed(t_obj)
         task_blocked = _is_task_blocked(t_obj)
+        raw_b_dict = bindings.get(key) or {}
+        task_auto_enabled = (
+            b_entry["auto_resend_enabled"] and brk_entry["auto_enabled"]
+            and ("auto_resend_enabled" in raw_b_dict or global_auto_enabled)
+        )
+        direct_has_error = bool(vital.get("has_error") or vital.get("has_load_error") or vital.get("detected_ui_error")
+                                or vital.get("network_hold") or vital.get("dual_stream"))
+        direct_idle = prompt_mode == "direct" and not task_auto_enabled and vital_state == "STOPPED" and not direct_has_error
+        detected_ui_error = vital["detected_ui_error"]
+        if prompt_mode == "direct" and vital["has_error"] and not (detected_ui_error or vital["has_load_error"]):
+            detected_ui_error = "网页回复未正常完成，请检查网页端"
+        direct_hint = "网页已回复，等待下一条指令。" if reply_preview else "已直发指令至网页端，等待回复…"
         is_stalled = (
             (not is_archived)
+            and not direct_idle
             and (not task_blocked)
             and (not task_completed)
             and (vital_state == "STOPPED")
@@ -5837,8 +6170,10 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
             card_bg = "#FFFBEB"
             card_border = "#FCD34D"
             dot_color = "#F59E0B"
-        elif vital_state == "LIVE" or elapsed_sec < 60:
-            status_badge = "● 工具正在执行中" if session_in_flight else ("● 网页对话流生成中" if vital["sse_active"] else "● 正在活跃执行")
+        elif direct_idle or vital_state == "LIVE" or elapsed_sec < 60:
+            status_badge = ("● " + direct_hint) if direct_idle else (
+                "● 工具正在执行中" if session_in_flight else ("● 网页对话流生成中" if vital["sse_active"] else "● 正在活跃执行")
+            )
             status_fg = "#15803D"
             status_bg = "#DCFCE7"
             status_border = "#86EFAC"
@@ -5885,13 +6220,6 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
         )
         clean_goal_sub = (goal_str[:60] + "…") if len(goal_str) > 60 else (goal_str or ws_name)
         retry_cnt = int(brk_entry.get("retry_count") or 0)
-        raw_b_dict = bindings.get(key) if isinstance(bindings.get(key), dict) else {}
-        has_explicit_task_auto = "auto_resend_enabled" in raw_b_dict
-        task_auto_enabled = (
-            bool(b_entry.get("auto_resend_enabled", True)) and bool(brk_entry.get("auto_enabled", True))
-            if has_explicit_task_auto
-            else (bool(b_entry.get("auto_resend_enabled", True)) and bool(brk_entry.get("auto_enabled", True)) and global_auto_enabled)
-        )
 
         card = {
             "SessionKey": key,
@@ -5912,7 +6240,7 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
             "ActionText": str(item["LastAction"] or clean_latest or "已连接"),
             "RailSubtitle": f"{step_count_text} · {clean_latest[:28]}" if clean_latest else step_count_text,
             "LatestSummary": clean_latest,
-            "HumanDiagnosis": human_diag,
+            "HumanDiagnosis": direct_hint if direct_idle else human_diag,
             "ProgressText": prog_text,
             "MetaText": meta_text,
             "StallAlertText": f"已停顿{task_stall_label}，请检查网页端" if is_stalled else "",
@@ -5924,11 +6252,11 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
             "IsDispatching": vital["is_dispatching"],
             "McpInFlight": vital["mcp_in_flight"],
             "TurnSeq": vital["turn_seq"],
-            "VitalHintText": vital["vital_hint_text"],
-            "VitalSubstate": vital["vital_substate"],
+            "VitalHintText": direct_hint if direct_idle else vital["vital_hint_text"],
+            "VitalSubstate": "CONFIRMED_STOPPED" if direct_idle else vital["vital_substate"],
             "LastToolAgeSec": vital["last_tool_age_sec"],
-            "SilenceCountdownSec": vital["silence_countdown_sec"],
-            "DetectedUiError": vital["detected_ui_error"],
+            "SilenceCountdownSec": 0 if direct_idle else vital["silence_countdown_sec"],
+            "DetectedUiError": detected_ui_error,
             "NetworkHold": bool(vital["network_hold"]),
             "HasComposer": bool(vital["has_composer"]),
             "HasLoadError": bool(vital["has_load_error"]),
@@ -5958,6 +6286,11 @@ def build_studio_snapshot(data_root: str, tasks_root: str, web_bridge_path: str 
             "StallMinutes": task_stall_minutes,
             "AutoWakeupEnabled": task_auto_enabled,
             "AutoResendEnabled": task_auto_enabled,
+            "PromptMode": prompt_mode,
+            "ProjectPrefix": b_entry["project_prefix"],
+            "WebLastReplyPreview": reply_preview,
+            "WebLastReplyTurnSeq": b_entry["last_reply_turn_seq"],
+            "WebLastReplyAt": b_entry["last_reply_at"],
             "TargetMode": b_entry["target_mode"],
             "Provider": b_entry.get("provider", "chatgpt"),
             "Carrier": b_entry.get("carrier", b_entry["browser_profile"]),
@@ -7462,16 +7795,8 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
         queue = state.get("queue") or []
         dirty = _cancel_blocked_auto_pending(state, blocked_ids, now_iso)
 
-        # R4: Prune expired tabs whose last_seen_at is older than 15 seconds
-        for tk, tv in list(tabs.items()):
-            if not isinstance(tv, dict):
-                tabs.pop(tk, None)
-                dirty = True
-                continue
-            t_seen = _parse_iso_epoch(str(tv.get("last_seen_at") or tv.get("last_seen") or ""))
-            if t_seen > 0 and (now_epoch - t_seen) > 15.0:
-                tabs.pop(tk, None)
-                dirty = True
+        if _prune_expired_tabs(tabs, bindings, now_epoch):
+            dirty = True
 
         for sess in snap.get("sessions", []):
             s_key = sess["SessionKey"]
@@ -7498,7 +7823,8 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
             matching_tabs = []
             if bound_uuid:
                 for t in tabs.values():
-                    if isinstance(t, dict) and t.get("conv_uuid") == bound_uuid:
+                    if (isinstance(t, dict) and t.get("conv_uuid") == bound_uuid
+                            and _platform(t) == _platform(binding) and _binding_host_matches(binding, t)):
                         t_seen = _parse_iso_epoch(str(t.get("last_seen_at") or t.get("last_seen") or ""))
                         if t_seen <= 0 or (now_epoch - t_seen) <= 15.0:
                             matching_tabs.append(t)
@@ -7653,9 +7979,9 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
                                     parent_msg_id=str(pm.get("id") or ""),
                                 )
                                 _bind_conv_uuid(binding, "", clear_if_empty=True)
-                                binding["tab_id"] = ""
+                                binding.update(tab_id="", tab_host_profile="")
                                 bound_uuid = ""
-                            h_txt = _build_handover_prompt(sess)
+                            h_txt = "请继续" if binding["prompt_mode"] == "direct" else _build_handover_prompt(sess)
                             pm["mode"] = "new_window_handover"
                             pm["conv_uuid"] = ""
                             pm["prompt"] = h_txt
@@ -7750,11 +8076,11 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
                         parent_msg_id=handover_msg_id,
                     )
                     _bind_conv_uuid(binding, "", clear_if_empty=True)
-                    binding["tab_id"] = ""
+                    binding.update(tab_id="", tab_host_profile="")
                     bound_uuid = ""
 
                 brk["consecutive_dead_handovers"] = int(brk.get("consecutive_dead_handovers") or 0) + 1
-                h_txt = _build_handover_prompt(sess)
+                h_txt = "请继续" if binding["prompt_mode"] == "direct" else _build_handover_prompt(sess)
                 msg_entry = {
                     "id": handover_msg_id,
                     "session_key": s_key,
@@ -7766,7 +8092,7 @@ def run_guardian_tick(data_root: str, tasks_root: str, web_bridge_path: str = ""
                     "target_title": sess.get("ShortTitle") or sess.get("Title", s_key),
                     "mode": "new_window_handover",
                     "is_auto_wakeup": True,
-                    "display_text": f"已发起跨窗口交接（携带 {s_key} 进度账本）",
+                    "display_text": h_txt if binding["prompt_mode"] == "direct" else f"已发起跨窗口交接（携带 {s_key} 进度账本）",
                     "prompt": h_txt,
                     "text": h_txt,
                     "browser": binding.get("browser", "Chrome"),
@@ -8508,6 +8834,15 @@ _UNBOUND_MANUAL_GRACE_SEC = 20.0
 ARCHIVE_UNDO_GRACE_SEC = 0.0  # Spec Decision 2.1: archive is reversible via the Archive Drawer ('↺ 还原'); no 5s undo delay needed
 
 
+def _resolve_handover_prompt(state: dict, session_key: str, tasks_root: str, original_user_text: str,
+                             fallback_prompt: str = "") -> str:
+    b = state["session_bindings"].get(session_key)
+    mode = _normalize_prompt_mode(b.get("prompt_mode"), _platform(b)) if b else "mcp_task"
+    if mode == "direct":
+        return (fallback_prompt or "").strip() or (original_user_text or "").strip() or "请继续"
+    return _build_handover_prompt_from_task_id(session_key, tasks_root, user_text=original_user_text)
+
+
 def _upgrade_msg_to_stop_loss_handover(state: dict, msg: dict, tasks_root: str, now_iso: str, reason: str, stop_old: bool) -> None:
     """Stop-loss mechanism (止损机制): the original conversation cannot take this message, so continue in a fresh
     conversation that carries the task ledger plus the user's instruction. When ``stop_old`` is set the old conversation
@@ -8537,7 +8872,7 @@ def _upgrade_msg_to_stop_loss_handover(state: dict, msg: dict, tasks_root: str, 
                 stop_before_archive=True,
             )
             _bind_conv_uuid(b_cur, "", clear_if_empty=True)
-            b_cur["tab_id"] = ""
+            b_cur.update(tab_id="", tab_host_profile="")
             b_cur["updated_at"] = now_iso
             state["session_bindings"][s_key] = b_cur
     msg["mode"] = "new_window_handover"
@@ -8546,13 +8881,14 @@ def _upgrade_msg_to_stop_loss_handover(state: dict, msg: dict, tasks_root: str, 
     msg["reasoning_effort"] = res_e
     msg["browser_tab_opened"] = False
     if s_key.startswith("tsk_") and tasks_root:
-        rebuilt = _build_handover_prompt_from_task_id(s_key, tasks_root, user_text=original)
-        msg["prompt"] = rebuilt
-        msg["text"] = rebuilt
+        msg["prompt"] = msg["text"] = _resolve_handover_prompt(
+            state, s_key, tasks_root, original, msg.get("prompt") or msg.get("text")
+        )
     msg["status"] = "pending"
     msg["handover_reason"] = reason
     msg.pop("claimed_at", None)
     msg.pop("claimed_tab_id", None)
+    msg.pop("claimed_tab_profile", None)
 
 
 # ============================================================================
@@ -8625,9 +8961,14 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
     title = str(tab_payload.get("title") or "").strip()
     browser = str(tab_payload.get("browser") or default_browser or "Chrome").strip()
     browser_profile = _normalize_profile_spec(str(tab_payload.get("browser_profile") or default_profile or "Chrome:Default").strip(), browser)
+    if (browser_profile.lower() == f"{browser.lower()}:default" and default_profile
+            and not default_profile.lower().endswith(":default") and _tab_host_matches(browser_profile, default_profile)):
+        browser_profile = default_profile
     handover_msg_id = str(tab_payload.get("handover_msg_id") or "").strip()
     tab_key = tab_id or conv_uuid or "default"
-    existing_rec = state["tabs"].get(tab_key) if isinstance(state.get("tabs"), dict) else None
+    tab_identity = f"{browser_profile.lower()}#{tab_key}"
+    storage_key = _tab_storage_key(state["tabs"], tab_key, browser_profile)
+    existing_rec = state["tabs"].get(storage_key)
     state_known = tab_payload.get("state_known", True)
 
     if state_known is False and isinstance(existing_rec, dict):
@@ -8689,6 +9030,12 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
         current_effort = str(tab_payload.get("current_effort") or (existing_rec.get("current_effort") if isinstance(existing_rec, dict) else "") or "").strip()
 
     tab_models = _normalize_available_models(tab_payload.get("available_models"))
+    reply_state = tab_payload
+    if state_known is False:
+        # A sleeping tab may have navigated since its last successful probe.
+        reply_state = existing_rec if existing_rec and existing_rec.get("url") == url else {}
+    last_reply_preview = str(reply_state.get("last_reply_preview") or "").strip()[:600]
+    last_reply_turn_seq = max(0, int(reply_state.get("last_reply_turn_seq") or 0)) if last_reply_preview else 0
     if tab_models:
         _store_provider_models(state, provider, tab_models, browser_profile)
     eff_catalog = tab_models or _provider_models(state, provider, browser_profile)
@@ -8714,6 +9061,8 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
         "has_user_draft": has_user_draft,
         "turn_seq": turn_seq,
         "last_live_at": last_live_at,
+        "last_reply_preview": last_reply_preview,
+        "last_reply_turn_seq": last_reply_turn_seq,
         "has_error": has_error,
         "has_composer": has_composer,
         "turn_incomplete": turn_incomplete,
@@ -8728,8 +9077,32 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
         "state_known": bool(state_known),
         "last_seen_at": now_iso,
     }
-    state["tabs"][tab_key] = tab_record
+    state["tabs"][storage_key] = tab_record
     ar_cfg = state.get("auto_resend_config") or {}
+
+    now_epoch = _parse_iso_epoch(now_iso)
+
+    def idle_tab_may_own(key: str, binding: dict) -> bool:
+        owner = binding.get("last_reply_tab_id")
+        if not owner:
+            bound = _bound_tab_identity(binding)
+            return not bound or bound == tab_identity
+        if owner == tab_identity:
+            return True
+        host, _, tid = owner.rpartition("#")
+        tab = state["tabs"].get(_tab_storage_key(state["tabs"], tid, host))
+        if tab and _bound_tab_identity(tab) == owner and now_epoch - _parse_iso_epoch(tab.get("last_seen_at")) <= 60:
+            return False
+        # An ACK can arrive before the delivered tab appears in the room (or even in tabs).
+        receipts = (m for m in state["queue"]
+                    if m.get("session_key") == key and _platform(m) == provider and m.get("status") == "delivered"
+                    and m.get("delivered_tab_id") and m.get("delivered_at"))
+        latest = max(receipts, key=lambda m: _parse_iso_epoch(m["delivered_at"]), default=None)
+        if latest and now_epoch - _parse_iso_epoch(latest["delivered_at"]) <= 60:
+            host = (latest.get("delivered_tab_profile") or latest.get("claimed_tab_profile")
+                    or latest.get("browser_profile") or binding["browser_profile"])
+            return f"{host.lower()}#{latest['delivered_tab_id']}" == tab_identity
+        return True
 
     # Spec v4.3 Q5: the user archived (or un-archived) the bound conversation inside ChatGPT -> pause / resume auto resend.
     if conv_uuid and state_known is not False:
@@ -8739,6 +9112,8 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
     if handover_msg_id and provider == "chatgpt":
         for msg in state["queue"]:
             if msg.get("id") == handover_msg_id and msg.get("session_key") and _platform(msg) == provider:
+                if not _tab_host_matches(msg.get("browser_profile") or "", browser_profile):
+                    break
                 s_key = msg["session_key"]
                 raw_b = dict(state["session_bindings"].get(s_key) or {})
                 if raw_b and _platform(raw_b) != provider:
@@ -8767,7 +9142,7 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
                         reconcile_delivered_by_activity_in_state(state, s_key, now_iso=now_iso, conv_uuid=conv_uuid)
                 if project_prefix:
                     b["project_prefix"] = project_prefix
-                b["tab_id"] = tab_key
+                b.update(tab_id=tab_key, tab_host_profile=browser_profile)
                 if title:
                     b["title"] = title
                 b["updated_at"] = now_iso
@@ -8802,6 +9177,8 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
             return tab_record
 
         if not cur_bound:
+            if b["tab_id"] and _bound_tab_identity(b) != tab_identity:
+                return tab_record  # A receipt on a known tab outranks hints on another page.
             # If user explicitly switched browser_profile and this idle tab is in a different browser, do not rebind back
             if b.get("browser_profile") and b["browser_profile"] != browser_profile and not is_generating and retired:
                 return tab_record
@@ -8824,16 +9201,19 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
             b["conv_uuid"] = conv_uuid
             if project_prefix:
                 b["project_prefix"] = project_prefix
-            b["tab_id"] = tab_key
+            b.update(tab_id=tab_key, tab_host_profile=browser_profile)
             if title:
                 b["title"] = title
             b["updated_at"] = now_iso
             state["session_bindings"][primary_hint] = b
             reconcile_delivered_by_activity_in_state(state, primary_hint, now_iso=now_iso, conv_uuid=conv_uuid)
         elif cur_bound == conv_uuid:
+            if not _binding_host_matches(b, tab_record):
+                return tab_record
             if project_prefix:
                 b["project_prefix"] = project_prefix
-            b["tab_id"] = tab_key
+            if state_known is not False and (is_generating or idle_tab_may_own(primary_hint, b)):
+                b.update(tab_id=tab_key, tab_host_profile=browser_profile)
             if title:
                 b["title"] = title
             b["updated_at"] = now_iso
@@ -8844,6 +9224,8 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
                 bool(t_existing.get("is_generating", False))
                 for t_existing in state["tabs"].values()
                 if isinstance(t_existing, dict) and t_existing.get("conv_uuid") == cur_bound
+                and now_epoch - _parse_iso_epoch(t_existing.get("last_seen_at")) <= 15
+                and _platform(t_existing) == provider and _binding_host_matches(b, t_existing)
             )
             if is_generating and not bound_tab_Generating:
                 prev_tab = str(b.get("tab_id") or "").strip()
@@ -8862,11 +9244,53 @@ def _update_tab_and_bindings(state: dict, tab_payload: dict, default_browser: st
                 _bind_conv_uuid(b, conv_uuid)
                 if project_prefix:
                     b["project_prefix"] = project_prefix
-                b["tab_id"] = tab_key
+                b.update(tab_id=tab_key, tab_host_profile=browser_profile)
                 if title:
                     b["title"] = title
                 b["updated_at"] = now_iso
                 state["session_bindings"][primary_hint] = b
+
+    # A delivery receipt can identify the tab before navigation reveals the room.
+    bindings = [(key, b) for key, b in state["session_bindings"].items()
+                if key != "__new_task__" and _platform(b) == provider]
+    tab_bindings = [(key, b) for key, b in bindings if tab_id and _bound_tab_identity(b) == tab_identity]
+    if conv_uuid and tab_bindings and not any(b.get("conv_uuid") == conv_uuid for _, b in bindings):
+        pending = [(key, b) for key, b in tab_bindings
+                   if not b.get("conv_uuid") and conv_uuid not in (b.get("retired_uuids") or [])]
+        if pending:
+            key, b = max(pending, key=lambda item: _parse_iso_epoch(item[1].get("updated_at")))
+            _bind_conv_uuid(b, conv_uuid)
+            if project_prefix:
+                b["project_prefix"] = b["project_prefix_by_provider"][provider] = project_prefix
+            if title:
+                b["title"] = title
+            b["updated_at"] = now_iso
+            reconcile_delivered_by_activity_in_state(state, key, now_iso=now_iso, conv_uuid=conv_uuid)
+
+    # Adopt replies only after the existing ownership/retirement checks above.
+    if state_known is not False and (is_generating or last_reply_preview):
+        for key, binding in bindings:
+            if not _binding_host_matches(binding, tab_record):
+                continue
+            same_room = conv_uuid and binding.get("conv_uuid") == conv_uuid
+            direct_tab = binding.get("prompt_mode") == "direct" and len(tab_bindings) == 1 and tab_bindings[0][0] == key
+            hinted = key in page_hints and (not binding.get("tab_id") or _bound_tab_identity(binding) == tab_identity)
+            before_navigation = not conv_uuid and not binding.get("conv_uuid") and (hinted or direct_tab)
+            if not (same_room or before_navigation):
+                continue
+            prev_reply_id = binding.get("last_reply_tab_id")
+            if not is_generating and not idle_tab_may_own(key, binding):
+                continue
+            if is_generating:
+                binding.update(last_reply_tab_id=tab_identity, tab_id=tab_key, tab_host_profile=browser_profile)
+            if not last_reply_preview:
+                continue
+            same_owner = prev_reply_id == tab_identity
+            if (not prev_reply_id or last_reply_preview != binding.get("last_reply_preview")
+                    or (same_owner and last_reply_turn_seq > int(binding.get("last_reply_turn_seq") or 0))):
+                binding.update(last_reply_preview=last_reply_preview, last_reply_turn_seq=last_reply_turn_seq,
+                               last_reply_at=now_iso, last_reply_tab_id=tab_identity, tab_id=tab_key,
+                               tab_host_profile=browser_profile)
 
     # Sync live model/effort snapshot onto any binding already bound to this conv_uuid
     if conv_uuid and (current_model or current_effort):
@@ -8940,14 +9364,7 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
                     m["status"] = "unconfirmed"
                     m["unconfirmed_at"] = now_iso
 
-        # R4: Prune expired tabs whose last_seen_at is older than 15 seconds (and cap at 40)
-        for tk, tv in list(state["tabs"].items()):
-            if not isinstance(tv, dict):
-                state["tabs"].pop(tk, None)
-                continue
-            t_seen = _parse_iso_epoch(str(tv.get("last_seen_at") or tv.get("last_seen") or ""))
-            if t_seen > 0 and (now_epoch - t_seen) > 15.0:
-                state["tabs"].pop(tk, None)
+        _prune_expired_tabs(state["tabs"], state["session_bindings"], now_epoch)
 
         top_models = _normalize_available_models(payload.get("available_models"))
         if top_models:
@@ -8976,7 +9393,8 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
                 m_prof = re.search(r"[?&]relay_profile=([^&#]+)", tp_url)
                 if m_prof:
                     decoded_prof = urllib.parse.unquote(m_prof.group(1)).strip()
-                    if decoded_prof and not decoded_prof.lower().endswith(":default"):
+                    if (decoded_prof and not decoded_prof.lower().endswith(":default")
+                            and _tab_host_matches(default_profile, decoded_prof)):
                         effective_poll_profile = decoded_prof
                         browser_instances[browser_instance_id]["bound_profile_key"] = decoded_prof
                         break
@@ -9025,8 +9443,9 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
             for m in state["queue"]
             if isinstance(m, dict) and m.get("status") == "claimed" and m.get("session_key")
         }
-        claimed_tabs: set[str] = {
-            str(m.get("claimed_tab_id") or "")
+        claimed_tabs = {
+            (str(m.get("claimed_tab_profile") or m.get("browser_profile") or effective_poll_profile).lower(),
+             str(m["claimed_tab_id"]))
             for m in state["queue"]
             if isinstance(m, dict) and m.get("status") == "claimed" and m.get("claimed_tab_id")
         }
@@ -9037,6 +9456,8 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
             out_t = []
             for t_rec in state["tabs"].values():
                 if not isinstance(t_rec, dict) or t_rec.get("conv_uuid") != conv_u or _platform(t_rec) != provider or t_rec.get("state_known") is False:
+                    continue
+                if not _tab_host_matches(target_profile, t_rec.get("browser_profile") or f"{t_rec.get('browser') or 'Chrome'}:Default"):
                     continue
                 t_seen = _parse_iso_epoch(str(t_rec.get("last_seen_at") or t_rec.get("last_seen") or ""))
                 if t_seen <= 0 or (now_epoch - t_seen) <= 15.0:
@@ -9063,6 +9484,7 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
             target_browser = str(msg.get("browser") or binding.get("browser") or default_browser).strip()
             project_prefix = _extract_project_prefix("", str(msg.get("project_prefix") or binding.get("project_prefix") or ""))
 
+            host_tabs = [pt for pt in polled_tabs if _tab_host_matches(target_profile, pt["browser_profile"])]
             if msg_mode == "new_window_handover":
                 if msg.get("defer_until_stopped"):
                     old_conv = str(binding.get("conv_uuid") or "").strip()
@@ -9073,7 +9495,7 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
                         )
                         if same_profile_batch:
                             old_tabs = [
-                                pt for pt in polled_tabs
+                                pt for pt in host_tabs
                                 if _platform(pt) == provider and pt.get("conv_uuid") == old_conv and pt.get("state_known") is not False
                             ]
                         else:
@@ -9098,20 +9520,21 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
                             parent_msg_id=str(msg.get("id") or ""),
                         )
                         _bind_conv_uuid(binding, "", clear_if_empty=True)
-                        binding["tab_id"] = ""
+                        binding.update(tab_id="", tab_host_profile="")
                         state["session_bindings"][msg_session_key] = binding
                     msg["defer_until_stopped"] = False
 
                 # 1. Check if one of the polled tabs is the newly opened handover tab carrying handover_msg_id
                 handover_tab = None
-                for pt in polled_tabs:
+                for pt in host_tabs:
                     if _platform(pt) != provider or pt.get("state_known") is False:
                         continue
                     if pt["handover_msg_id"] == msg_id or (msg_id and f"msg_id={msg_id}" in pt["url"]):
                         handover_tab = pt
                         break
                 if handover_tab:
-                    if handover_tab["tab_id"] in claimed_tabs or handover_tab.get("has_user_draft"):
+                    claim_key = (handover_tab["browser_profile"].lower(), handover_tab["tab_id"])
+                    if claim_key in claimed_tabs or handover_tab.get("has_user_draft"):
                         if msg_session_key:
                             claimed_sessions.add(msg_session_key)
                         continue
@@ -9124,9 +9547,10 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
                     msg["status"] = "claimed"
                     msg["claimed_at"] = now_iso
                     msg["claimed_tab_id"] = handover_tab["tab_id"]
+                    msg["claimed_tab_profile"] = handover_tab["browser_profile"]
                     if msg_session_key:
                         claimed_sessions.add(msg_session_key)
-                    claimed_tabs.add(handover_tab["tab_id"])
+                    claimed_tabs.add(claim_key)
                     if handover_tab["conv_uuid"] and provider == "chatgpt":
                         _bind_conv_uuid(binding, handover_tab["conv_uuid"])
                         state["session_bindings"][msg_session_key] = binding
@@ -9181,6 +9605,8 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
 
             # For in_place_wakeup / custom_message: NEVER hijack a blank new chat tab!
             # Only deliver to a non-retired tab matching target_conv_uuid, active page_hints, or inherited __new_task__ / single active conversation tab
+            if not target_conv_uuid and binding.get("tab_id"):
+                continue  # Delivery confirmed the tab; navigation has not identified its room yet.
             if not target_conv_uuid and not binding.get("retired_uuids"):
                 nt_b = state["session_bindings"].get("__new_task__")
                 nt_conv = str(nt_b.get("conv_uuid") or "").strip() if isinstance(nt_b, dict) else ""
@@ -9194,7 +9620,7 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
 
             target_tab = None
             candidate_conv_tabs = []
-            for pt in polled_tabs:
+            for pt in host_tabs:
                 if _platform(pt) != provider or pt.get("state_known") is False:
                     continue
                 pt_uuid = pt["conv_uuid"]
@@ -9239,13 +9665,14 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
                 msg["mode"] = "new_window_handover"
                 msg["conv_uuid"] = ""
                 if msg_session_key.startswith("tsk_"):
-                    rebuilt = _build_handover_prompt_from_task_id(msg_session_key, tasks_root, user_text=original)
-                    msg["prompt"] = rebuilt
-                    msg["text"] = rebuilt
+                    msg["prompt"] = msg["text"] = _resolve_handover_prompt(
+                        state, msg_session_key, tasks_root, original, msg.get("prompt") or msg.get("text")
+                    )
                 continue
 
             if target_tab:
                 t_id_str = str(target_tab["tab_id"])
+                claim_key = (target_tab["browser_profile"].lower(), t_id_str)
                 same_conv_tabs = _fresh_known_tabs_for_conv(target_tab["conv_uuid"]) if target_tab.get("conv_uuid") else [target_tab]
                 if not same_conv_tabs:
                     same_conv_tabs = [target_tab]
@@ -9269,7 +9696,7 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
                     default=0.0,
                 )
                 if (
-                    t_id_str in claimed_tabs
+                    claim_key in claimed_tabs
                     or tab_dispatching
                     or (tab_live and not manual_steer)
                     or (tab_draft and not manual_steer)
@@ -9280,16 +9707,17 @@ def handle_web_bridge_poll(wb_path: str, tasks_root: str, payload: dict) -> dict
                     continue
                 if target_tab["conv_uuid"] and not binding.get("conv_uuid"):
                     _bind_conv_uuid(binding, target_tab["conv_uuid"])
-                    binding["tab_id"] = t_id_str
+                    binding.update(tab_id=t_id_str, tab_host_profile=target_tab["browser_profile"])
                     state["session_bindings"][msg_session_key] = binding
                 if target_tab["conv_uuid"] and not msg.get("conv_uuid"):
                     msg["conv_uuid"] = target_tab["conv_uuid"]
                 msg["status"] = "claimed"
                 msg["claimed_at"] = now_iso
                 msg["claimed_tab_id"] = t_id_str
+                msg["claimed_tab_profile"] = target_tab["browser_profile"]
                 if msg_session_key:
                     claimed_sessions.add(msg_session_key)
-                claimed_tabs.add(t_id_str)
+                claimed_tabs.add(claim_key)
                 matched_messages.append(msg)
                 dispatches.append({
                     "open_new_tab": False,
@@ -9449,12 +9877,14 @@ def cold_start_pending_hosts(wb_path: str, only_msg_id: str = "", tasks_root: st
                             m["conv_uuid"] = conv
             mode = str(m.get("mode") or "")
             if mode != "new_window_handover" and not conv:
+                if (state["session_bindings"].get(s_key) or {}).get("tab_id"):
+                    continue  # An ACKed tab may still be navigating.
                 original = str(m.get("display_text") or "") if mode == "custom_message" else ""
                 m["mode"] = mode = "new_window_handover"
                 if s_key.startswith("tsk_") and tasks_root:
-                    rebuilt = _build_handover_prompt_from_task_id(s_key, tasks_root, user_text=original)
-                    m["prompt"] = rebuilt
-                    m["text"] = rebuilt
+                    m["prompt"] = m["text"] = _resolve_handover_prompt(
+                        state, s_key, tasks_root, original, m.get("prompt") or m.get("text")
+                    )
             base = _platform_base(m, str(m.get("project_prefix") or "").strip()).rstrip("/")
             prof_qs = f"relay_profile={urllib.parse.quote(profile)}"
             if mode == "new_window_handover":
@@ -9528,51 +9958,56 @@ def _enqueue_web_bridge_message(wb_path: str, payload: dict, now_iso: str, tasks
     is_new_task = bool(tasks_root) and (session_key == "__new_task__" or (not session_key and bool(payload.get("create_task"))))
     created_task_id = ""
     superseded_ids: list[str] = []
-    if is_new_task:
-        eff_data_root = data_root or (os.path.dirname(os.path.dirname(os.path.abspath(wb_path))) if wb_path else "")
-        first_text = user_text or text
-        prep = prepare_app_task_for_dispatch(
-            tasks_root,
-            eff_data_root,
-            wb_path,
-            first_text,
-            bool(payload.get("is_single_pane_replace", False)),
-            now_iso,
-        )
-        created_task_id = str(prep["task"]["id"])
-        superseded_ids = list(prep["superseded"])
-        session_key = created_task_id
-        wfr_id = created_task_id
-        title = str(prep["task"]["title"])
-        requested_mode = "new_window_handover"
-        has_user_text_key = False
-        user_text = ""
-        display_text = display_text or str(first_text or "").strip() or _DEFAULT_NEW_TASK_PROMPT
-        text = build_app_task_prompt(first_text, created_task_id)
-
     msg_id = f"msg_{uuid.uuid4().hex[:12]}"
     with _WEB_BRIDGE_LOCK:
         state = _load_web_bridge_state(wb_path)
         ar_cfg = state.get("auto_resend_config") or {}
         if is_new_task:
-            _inherit_new_task_binding(
+            preset = _ensure_binding_entry(state["session_bindings"].get("__new_task__"), default_cfg=ar_cfg)
+            provider = _platform(payload) if payload.get("provider") else preset["provider"]
+            requested_prompt_mode = str(payload.get("prompt_mode") or "").strip()
+            if not requested_prompt_mode and provider == "gemini":
+                requested_prompt_mode = (preset["prompt_mode"] if preset["provider"] == provider
+                                         else preset["prompt_mode_by_provider"][provider])
+            prompt_mode = _normalize_prompt_mode(requested_prompt_mode, provider)
+            first_text = user_text or text or ("请继续" if prompt_mode == "direct" else "")
+            prep = prepare_app_task_for_dispatch(
+                tasks_root, data_root or os.path.dirname(os.path.dirname(os.path.abspath(wb_path))), wb_path,
+                first_text, bool(payload.get("is_single_pane_replace", False)), now_iso, prompt_mode,
+            )
+            session_key = wfr_id = created_task_id = prep["task"]["id"]
+            superseded_ids = list(prep["superseded"])
+            title = prep["task"]["title"]
+            requested_mode = "new_window_handover"
+            has_user_text_key = False
+            user_text = ""
+            display_text = display_text or first_text or _DEFAULT_NEW_TASK_PROMPT
+            text = first_text if prompt_mode == "direct" else build_app_task_prompt(first_text, session_key)
+            new_binding = _inherit_new_task_binding(
                 state,
                 session_key,
                 ar_cfg,
                 {
                     "provider": payload.get("provider"),
+                    "prompt_mode": prompt_mode,
                     "browser_profile": explicit_profile,
                     "carrier_by_provider": payload.get("carrier_by_provider"),
                     "target_model": payload.get("target_model"),
                     "reasoning_effort": payload.get("reasoning_effort"),
                 },
             )
+            new_binding["prompt_mode_by_provider"][provider] = prompt_mode
+            if prompt_mode == "direct" or "auto_resend_enabled" in payload:
+                new_binding["auto_resend_enabled"] = bool(payload.get("auto_resend_enabled", False))
+            if "project_prefix" in payload:
+                new_binding["project_prefix"] = _extract_project_prefix("", payload["project_prefix"], provider_hint=provider)
+                new_binding["project_prefix_by_provider"][provider] = new_binding["project_prefix"]
         binding = _ensure_binding_entry(state["session_bindings"].get(session_key), explicit_profile or None, default_cfg=ar_cfg)
         provider = _platform(payload if payload.get("provider") else binding)
         binding["provider"] = provider
         if not conv_uuid and binding.get("conv_uuid"):
             conv_uuid = binding["conv_uuid"]
-        if not conv_uuid and not binding.get("retired_uuids") and session_key and session_key != "__new_task__" and not is_new_task:
+        if not conv_uuid and not binding.get("tab_id") and not binding.get("retired_uuids") and session_key and session_key != "__new_task__" and not is_new_task:
             for t_val in state.get("tabs", {}).values():
                 if isinstance(t_val, dict) and _platform(t_val) == provider and t_val.get("conv_uuid") and session_key in (t_val.get("page_hints") or []):
                     conv_uuid = str(t_val["conv_uuid"]).strip()
@@ -9590,7 +10025,7 @@ def _enqueue_web_bridge_message(wb_path: str, payload: dict, now_iso: str, tasks
             if conv_uuid:
                 _bind_conv_uuid(binding, conv_uuid)
                 state["session_bindings"][session_key] = binding
-        project_prefix = _extract_project_prefix("", str(payload.get("project_prefix") or binding.get("project_prefix") or ""))
+        project_prefix = _extract_project_prefix("", payload.get("project_prefix", binding["project_prefix"]), provider_hint=provider)
 
         browser_profile = _resolve_compatible_carrier_for_provider(
             provider,
@@ -9620,6 +10055,7 @@ def _enqueue_web_bridge_message(wb_path: str, payload: dict, now_iso: str, tasks
         host_offline_upgrade = (
             _HOST_SIDE_EFFECTS_ENABLED
             and not host_online
+            and not binding.get("tab_id")
             and not conv_uuid
             and not is_new_task
             and requested_mode in ("", "custom_message", "in_place_wakeup")
@@ -9635,7 +10071,7 @@ def _enqueue_web_bridge_message(wb_path: str, payload: dict, now_iso: str, tasks
         )
         if archived_upgrade:
             _bind_conv_uuid(binding, "", clear_if_empty=True)
-            binding["tab_id"] = ""
+            binding.update(tab_id="", tab_host_profile="")
             binding["conv_archived"] = False
             if binding.get("archive_auto_paused"):
                 binding["auto_resend_enabled"] = True
@@ -9663,7 +10099,7 @@ def _enqueue_web_bridge_message(wb_path: str, payload: dict, now_iso: str, tasks
                 None,
             )
 
-        cross_browser_pending = (not conv_uuid) and bool(binding.get("retired_uuids"))
+        cross_browser_pending = not conv_uuid and not binding.get("tab_id") and bool(binding.get("retired_uuids"))
         if (
             requested_mode == "new_window_handover"
             or binding.get("target_mode") == "new_window"
@@ -9736,7 +10172,9 @@ def _enqueue_web_bridge_message(wb_path: str, payload: dict, now_iso: str, tasks
 
         # 4-State Payload Assembly (Spec v3.1 Section 3.3.3)
         if mode == "new_window_handover":
-            if has_user_text_key or not text:
+            if binding["prompt_mode"] == "direct":
+                text = user_text or text or "请继续"
+            elif has_user_text_key or not text:
                 text = _build_handover_prompt_from_task_id(session_key, tasks_root, user_text=user_text)
             elif user_text and "【用户追加指令】" not in text:
                 text = f"{text}\n\n【用户追加指令】：{user_text}"
@@ -9774,7 +10212,7 @@ def _enqueue_web_bridge_message(wb_path: str, payload: dict, now_iso: str, tasks
                 stop_before_archive=True,
             )
             _bind_conv_uuid(binding, "", clear_if_empty=True)
-            binding["tab_id"] = ""
+            binding.update(tab_id="", tab_host_profile="")
             state["session_bindings"][session_key] = binding
 
         new_stage = "HandoverSent" if mode == "new_window_handover" else "WakeupSent"
@@ -9825,6 +10263,8 @@ def _enqueue_web_bridge_message(wb_path: str, payload: dict, now_iso: str, tasks
         if session_key:
             max_retries = max(1, int(binding.get("max_retries") or ar_cfg.get("max_retries") or 1))
             brk = _ensure_breaker_entry(state["breakers"].get(session_key), cmd_count, session_key=session_key)
+            if is_new_task:
+                brk["auto_enabled"] = binding["auto_resend_enabled"]
             # Manual user send immediately clears any circuit-breaker Tripped state (Spec v4.2 Section 4.3.3)
             brk["tripped"] = False
             brk["tripped_at"] = ""
@@ -10153,7 +10593,7 @@ def _open_session_web_tab(wb_path: str, payload: dict) -> dict:
                 if project_prefix:
                     binding["project_prefix"] = project_prefix
                 if matched_tab and matched_tab.get("tab_id"):
-                    binding["tab_id"] = str(matched_tab["tab_id"])
+                    binding.update(tab_id=str(matched_tab["tab_id"]), tab_host_profile=matched_tab.get("browser_profile") or browser_profile)
                 if matched_tab and matched_tab.get("title"):
                     binding["title"] = str(matched_tab["title"])
                 binding["updated_at"] = _utc_now_iso()
@@ -10552,7 +10992,9 @@ def _handle_studio_action_impl(data_root: str, tasks_root: str, wb_path: str, pa
             new_conv = str(payload.get("conv_uuid") or "").strip()
             new_tab_id = str(payload.get("tab_id") or "").strip()
             new_title = str(payload.get("title") or "").strip()
-            new_proj = _extract_project_prefix("", str(payload.get("project_prefix") or ""))
+            has_project_prefix = ("project_prefix" in changed_set) if changed_set is not None else ("project_prefix" in payload)
+            has_prompt_mode = ("prompt_mode" in changed_set) if changed_set is not None else ("prompt_mode" in payload)
+            is_launchpad = session_key in ("", "__new_task__")
             new_mode = str(payload.get("target_mode") or "").strip() if (changed_set is None or "target_mode" in changed_set) else ""
 
             prev_provider = _platform(b)
@@ -10568,9 +11010,17 @@ def _handle_studio_action_impl(data_root: str, tasks_root: str, wb_path: str, pa
             if new_provider:
                 eff_provider = _normalize_studio_provider(new_provider, default=prev_provider)
                 if eff_provider != prev_provider:
+                    if b["project_prefix"]:
+                        b["project_prefix_by_provider"][prev_provider] = b["project_prefix"]
                     _bind_conv_uuid(b, "", clear_if_empty=True)
-                    b["tab_id"] = ""
-                    b["project_prefix"] = ""
+                    b.update(tab_id="", tab_host_profile="")
+                    b["project_prefix"] = b["project_prefix_by_provider"].get(eff_provider, "")
+                    b.update(last_reply_preview="", last_reply_turn_seq=0, last_reply_at="", last_reply_tab_id="")
+                    if is_launchpad:
+                        b["prompt_mode"] = b["prompt_mode_by_provider"][eff_provider]
+                        b["auto_resend_enabled"] = b["prompt_mode"] != "direct"
+                    elif not new_mode:
+                        b["target_mode"] = "new_window"
                 b["provider"] = eff_provider
             else:
                 eff_provider = prev_provider
@@ -10624,7 +11074,7 @@ def _handle_studio_action_impl(data_root: str, tasks_root: str, wb_path: str, pa
                             carrier=prev_prof,
                         )
                         _bind_conv_uuid(b, "", clear_if_empty=True)
-                    b["tab_id"] = ""
+                    b.update(tab_id="", tab_host_profile="")
                 b["browser_profile"] = new_prof
                 b["carrier"] = new_prof
                 b["browser"] = (
@@ -10664,11 +11114,27 @@ def _handle_studio_action_impl(data_root: str, tasks_root: str, wb_path: str, pa
                 _bind_conv_uuid(b, "", clear_if_empty=True)
 
             if new_tab_id or "tab_id" in payload:
-                b["tab_id"] = new_tab_id
+                b.update(tab_id=new_tab_id, tab_host_profile=b["browser_profile"] if new_tab_id else "")
             if new_title:
                 b["title"] = new_title
-            if new_proj:
-                b["project_prefix"] = new_proj
+            raw_target_provider = str(payload.get("target_provider") or "").strip()
+            target_provider = _normalize_studio_provider(raw_target_provider, default=eff_provider) if raw_target_provider else eff_provider
+            if has_project_prefix:
+                raw_prefix = str(payload.get("project_prefix") or "").strip()
+                prefix = _extract_project_prefix("", raw_prefix, provider_hint=target_provider)
+                gemini_home = target_provider == "gemini" and raw_prefix in ("/app", "https://gemini.google.com/app")
+                if raw_prefix and not prefix and not gemini_home:
+                    return {"ok": False, "error": "请输入有效的平台入口路径或链接。"}
+                b["project_prefix_by_provider"][target_provider] = prefix
+                if target_provider == eff_provider:
+                    b["project_prefix"] = prefix
+            if has_prompt_mode:
+                mode = _normalize_prompt_mode(payload.get("prompt_mode"), target_provider)
+                b["prompt_mode_by_provider"][target_provider] = mode
+                if target_provider == eff_provider:
+                    b["prompt_mode"] = mode
+                    if is_launchpad:
+                        b["auto_resend_enabled"] = mode != "direct"
             if new_mode:
                 b["target_mode"] = _normalize_target_mode(new_mode)
                 if session_key in ("", "__new_task__"):
@@ -10724,7 +11190,7 @@ def _handle_studio_action_impl(data_root: str, tasks_root: str, wb_path: str, pa
             if has_target_model or has_reasoning_effort:
                 b["user_locked_model"] = str(b.get("target_model") or "").strip().lower() not in ("", "inherit", "auto")
                 b["user_locked_effort"] = str(b.get("reasoning_effort") or "").strip().lower() not in ("", "inherit", "auto")
-            auto_resend_changed = (
+            auto_resend_changed = target_provider == eff_provider and (
                 bool({"auto_resend_enabled", "enabled"} & changed_set)
                 if changed_set is not None
                 else True
@@ -10797,6 +11263,14 @@ def handle_web_bridge_ack_deliver(wb_path: str, payload: dict, now_iso: str = ""
             claimed_tab_id = str(m.get("claimed_tab_id") or "").strip()
             if claimed_tab_id and tab_id and claimed_tab_id != tab_id:
                 break
+            claimed_host = str(m.get("claimed_tab_profile") or "")
+            ack_host = str(payload.get("browser_profile") or claimed_host).strip()
+            if ack_host:
+                ack_host = _normalize_profile_spec(ack_host, payload.get("browser") or m.get("browser") or "Chrome")
+            if claimed_host and ack_host.lower().endswith(":default") and _tab_host_matches(ack_host, claimed_host):
+                ack_host = claimed_host
+            if claimed_host and claimed_host.lower() != ack_host.lower():
+                break
             m["status"] = "delivered"
             m["delivered_at"] = eff_now
             if tab_id:
@@ -10834,12 +11308,14 @@ def handle_web_bridge_ack_deliver(wb_path: str, payload: dict, now_iso: str = ""
                     _bind_conv_uuid(b, conv_uuid)
                 elif msg_mode == "new_window_handover" and old_conv:
                     _bind_conv_uuid(b, "", clear_if_empty=True)
-                ack_tab_rec = (state.get("tabs") or {}).get(tab_id) if tab_id and isinstance(state.get("tabs"), dict) else None
+                expected_profile = ack_host or m.get("browser_profile") or b["browser_profile"]
+                ack_tab_rec = state["tabs"].get(_tab_storage_key(state["tabs"], tab_id, expected_profile)) or {}
+                tab_host = _normalize_profile_spec(ack_host or ack_tab_rec.get("browser_profile") or expected_profile, b["browser"])
                 ack_proj = _extract_project_prefix(
-                    str(payload.get("url") or (ack_tab_rec or {}).get("url") or ""),
+                    str(payload.get("url") or ack_tab_rec.get("url") or ""),
                     str(
                         payload.get("project_prefix")
-                        or (ack_tab_rec or {}).get("project_prefix")
+                        or ack_tab_rec.get("project_prefix")
                         or m.get("project_prefix")
                         or ""
                     ),
@@ -10848,7 +11324,11 @@ def handle_web_bridge_ack_deliver(wb_path: str, payload: dict, now_iso: str = ""
                 if ack_proj:
                     b["project_prefix"] = ack_proj
                 if tab_id:
-                    b["tab_id"] = tab_id
+                    delivered_id = f"{tab_host.lower()}#{tab_id}"
+                    if _bound_tab_identity(b) != delivered_id or b["last_reply_tab_id"] != delivered_id:
+                        b["last_reply_tab_id"] = ""
+                    m["delivered_tab_profile"] = tab_host
+                    b.update(tab_id=tab_id, tab_host_profile=tab_host)
                 b["updated_at"] = eff_now
                 state["session_bindings"][s_key] = b
             acked = True
@@ -10888,6 +11368,7 @@ def handle_web_bridge_release_claim(wb_path: str, payload: dict, now_iso: str = 
                 m["status"] = "pending"
                 m.pop("claimed_at", None)
                 m.pop("claimed_tab_id", None)
+                m.pop("claimed_tab_profile", None)
                 m.pop("unconfirmed_at", None)
                 m["last_release_reason"] = reason
                 m["last_released_at"] = eff_now
@@ -10903,7 +11384,7 @@ def handle_web_bridge_release_claim(wb_path: str, payload: dict, now_iso: str = 
                         old_a = str(b_a.get("conv_uuid") or "").strip()
                         if old_a:
                             _bind_conv_uuid(b_a, "", clear_if_empty=True)
-                            b_a["tab_id"] = ""
+                            b_a.update(tab_id="", tab_host_profile="")
                         b_a["conv_archived"] = False
                         state["session_bindings"][s_key_a] = b_a
                 cur_status = "pending"
@@ -11304,6 +11785,57 @@ class ShieldHandler(AuthorizationHTTPMixin, BaseHTTPRequestHandler):
         if not head_only:
             self.wfile.write(body)
 
+    def _try_serve_public_brand_asset(self, norm_path: str, head_only: bool = False) -> bool:
+        if getattr(self, "_private_authenticated", False):
+            return False
+        key = str(norm_path or "").lower()
+        if key not in _PUBLIC_ICON_ROUTES:
+            return False
+        assets = _get_brand_icon_assets()
+        entry = assets.get(key)
+        if not entry:
+            return False
+        mime_type, body = entry
+        self.send_response(200)
+        self.send_header("Content-Type", mime_type)
+        self.send_header("Cache-Control", "public, max-age=86400")
+        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self._send_cors_headers()
+        self.send_header("Content-Length", str(len(body)))
+        self._apply_connection_header()
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+        return True
+
+    def _should_serve_root_brand_html(self, norm_path: str) -> bool:
+        if norm_path != "/" or getattr(self, "_private_authenticated", False):
+            return False
+        if not self.headers:
+            return True
+        if str(self.headers.get("Authorization") or "").strip():
+            return False
+        if str(self.headers.get("Mcp-Session-Id") or "").strip():
+            return False
+        accept = str(self.headers.get("Accept") or "").lower()
+        if "text/event-stream" in accept and "text/html" not in accept:
+            return False
+        return True
+
+    def _serve_root_brand_html(self, head_only: bool = False):
+        body = _build_public_brand_discovery_html()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self._send_cors_headers()
+        self.send_header("Content-Length", str(len(body)))
+        self._apply_connection_header()
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
     def _handle_studio_events(self, parsed_url, qs: dict):
         since_sig = str((qs.get("since_sig") or qs.get("since_rev") or [""])[0] or "").strip()
         raw_max = str((qs.get("max_events") or ["0"])[0] or "0").strip()
@@ -11410,6 +11942,11 @@ class ShieldHandler(AuthorizationHTTPMixin, BaseHTTPRequestHandler):
         if req_path in _OAUTH_AUTH_SERVER_PATHS:
             self._handle_oauth_authorization_server(head_only=True)
             return
+        if self._try_serve_public_brand_asset(req_path, head_only=True):
+            return
+        if self._should_serve_root_brand_html(req_path):
+            self._serve_root_brand_html(head_only=True)
+            return
         if req_path in ("/mcp", "/"):
             if self._check_mcp_oauth_guard():
                 self._send_json(200, {"ok": True}, head_only=True)
@@ -11453,6 +11990,13 @@ class ShieldHandler(AuthorizationHTTPMixin, BaseHTTPRequestHandler):
 
         if norm_path in _OAUTH_AUTHORIZE_PATHS:
             self._handle_oauth_authorize(method="GET")
+            return
+
+        if self._try_serve_public_brand_asset(norm_path, head_only=False):
+            return
+
+        if self._should_serve_root_brand_html(norm_path):
+            self._serve_root_brand_html(head_only=False)
             return
 
         if req_path in ("/studio/events", "/__studio__/events") or req_path.startswith("/studio/events/") or req_path.startswith("/__studio__/events/"):
@@ -11746,6 +12290,7 @@ class ShieldHandler(AuthorizationHTTPMixin, BaseHTTPRequestHandler):
 
         is_tools_list = False
         is_tools_call = False
+        is_initialize = False
         is_context_call = False
         is_task_tool = False
         active_entry = None
@@ -11755,7 +12300,9 @@ class ShieldHandler(AuthorizationHTTPMixin, BaseHTTPRequestHandler):
                 req_json = json.loads(body.decode("utf-8"))
                 if isinstance(req_json, dict):
                     rpc_method = req_json.get("method")
-                    if rpc_method == "tools/list":
+                    if rpc_method == "initialize":
+                        is_initialize = True
+                    elif rpc_method == "tools/list":
                         is_tools_list = True
                         record_tools_list_sync(getattr(self.server, "activity_path", ""))
                     elif rpc_method == "tools/call":
@@ -11859,6 +12406,8 @@ class ShieldHandler(AuthorizationHTTPMixin, BaseHTTPRequestHandler):
                     resp_bytes = rewrite_tools_list_payload(resp_bytes)
                     if grant is not None:
                         resp_bytes = filter_tools_payload(resp_bytes, grant)
+                elif is_initialize and not getattr(self, "_private_authenticated", False):
+                    resp_bytes = rewrite_initialize_payload(resp_bytes, self._resolve_public_base_url())
                 elif is_tools_call:
                     ws_hint = str((active_entry or {}).get("workspace_hint") or "")
                     reminder = build_active_tasks_reminder(self.server.tasks_root, self.server.data_root, ws_hint) if is_context_call else ""

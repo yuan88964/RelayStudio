@@ -14,9 +14,9 @@
     gemini: {
       room: /^\/(?:u\/\d+\/)?(?:app|gem\/[a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)\/?$/,
       user: 'user-query, [data-testid="user-query"]',
-      composer: 'rich-textarea [contenteditable="true"]',
+      composer: ['rich-textarea .ql-editor[contenteditable="true"]', 'rich-textarea [role="textbox"][contenteditable="true"]', 'rich-textarea [contenteditable="true"]'],
       send: 'button.send-button',
-      stop: 'button[aria-label*="Stop response"], button[aria-label*="停止回答"], button[aria-label*="Stop generating"], button[aria-label*="停止生成"], button.stop-button, input-area-v2 button[aria-label*="Stop"], .input-area button[aria-label*="Stop"], .input-area-container button[aria-label*="Stop"], .text-input-field button[aria-label*="Stop"]',
+      stop: 'button[aria-label*="Stop response"], button[aria-label*="停止回答"], button[aria-label*="Stop generating"], button[aria-label*="停止生成"], button[aria-label*="Detener" i], button[aria-label*="Arrêter" i], button.stop-button, button.send-button.stop, input-area-v2 button[aria-label*="Stop"], .input-area button[aria-label*="Stop"], .input-area-container button[aria-label*="Stop"], .text-input-field button[aria-label*="Stop"], :is(input-area-v2, .input-area-container, .input-area) button:has(mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"], .stop-icon)',
     },
     claude: {room: /\/chat\/([a-zA-Z0-9_-]+)(?:[/?#]|$)/, user: '[data-testid="user-message"]', composer: 'div.ProseMirror[contenteditable="true"]', send: 'button[aria-label="Send message"]', stop: 'button[aria-label="Stop response"], button[aria-label="停止响应"]'},
   }[PROVIDER];
@@ -339,7 +339,7 @@
   }
 
   function isGeneratingState() {
-    return Boolean(findActiveStopButton());
+    return isSseActive() || Boolean(findActiveStopButton());
   }
 
   function readComposerCleanText() {
@@ -917,7 +917,7 @@
 
   function findComposerElement() {
     const selectors = [
-      ...(SITE.composer ? [SITE.composer] : []),
+      ...[SITE.composer || []].flat(),
       "#prompt-textarea",
       'div#prompt-textarea[contenteditable="true"]',
       'div.ProseMirror[contenteditable="true"]',
@@ -955,6 +955,7 @@
   function findSendButton() {
     const selectors = [
       ...(SITE.send ? [SITE.send] : []),
+      ...(PROVIDER === "gemini" ? ['button[aria-label*="Enviar" i]', 'button[aria-label*="Envoyer" i]', '.trailing-actions-wrapper button:has(mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"])'] : []),
       'button[data-testid="send-button"]',
       'button[data-testid*="send"]',
       'button[aria-label*="Send prompt"]',
@@ -972,6 +973,10 @@
           const cls = String(btn.className || "");
           const aria = String((typeof btn.getAttribute === "function" && btn.getAttribute("aria-label")) || "");
           if (/\bstop(?:-button)?\b/i.test(cls) || /\bstop\b|停止/i.test(aria)) continue;
+          if (PROVIDER === "gemini" && (
+            /detener|arrêter|voice|microphone|micrófono|语音|麦克风/i.test(aria + " " + cls) ||
+            btn.querySelector?.('mat-icon:is([fonticon="stop"], [data-mat-icon-name="stop"], [fonticon="mic"], [data-mat-icon-name="mic"]), .stop-icon')
+          )) continue;
         }
         return btn;
       }
@@ -1168,7 +1173,7 @@
     }
 
     if (!inserted || (el.innerText || "").trim().length === 0) {
-      el.innerHTML = "";
+      while (el.firstChild) el.removeChild(el.firstChild);
       const lines = text.split(/\r?\n/);
       for (const line of lines) {
         const p = document.createElement("p");
@@ -1342,6 +1347,11 @@
         let confirmedBubbleAt = 0;
         let postConfirmPolls = 0;
         for (let attempt = 0; attempt < 209 && Date.now() < deadline; attempt++) {
+          const ds = document.documentElement.dataset;
+          if (PROVIDER === "gemini" && ds.relayDispatchId === dispatchId && ds.relayDispatchStatus === "failed") {
+            acceptanceOutcome = "failed";
+            break;
+          }
           const nodes = Array.from(document.querySelectorAll(SITE.user));
           const found =
             nodes.length > priorUserNodes.size &&
@@ -1459,6 +1469,18 @@
     return false;
   }
 
+  function extractLastReplyPreview(generating = isGeneratingState()) {
+    if (PROVIDER !== "gemini" || generating || isBusySending) return "";
+    const reply = Array.from(document.querySelectorAll("model-response")).reverse().find(isVisibleDomElement);
+    if (!reply) return "";
+    const clone = (reply.querySelector("message-content, .markdown, .model-response-text") || reply).cloneNode(true);
+    for (const noise of clone.querySelectorAll('mat-icon, .mat-icon, .google-symbols, button, [aria-hidden="true"], .cdk-visually-hidden')) noise.remove();
+    for (const br of clone.querySelectorAll("br")) br.replaceWith("\n");
+    for (const block of clone.querySelectorAll("p, div, li, pre, blockquote, tr, h1, h2, h3, h4, h5, h6")) block.append("\n");
+    const text = clone.textContent.replace(/\r\n?/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    return text.length <= 600 ? text : text.slice(0, 599).replace(/[\uD800-\uDBFF]$/, "") + "…";
+  }
+
   function buildLocalTabState() {
     // Spec v4.7 1.2: a send stuck longer than 30s (throttled background timers) must not report is_dispatching forever.
     if (isBusySending && busySendStartedAtMs > 0 && Date.now() - busySendStartedAtMs > 30000) {
@@ -1482,6 +1504,8 @@
     const uiErrorText = String(extractUiErrorText() || "");
     const turnIncomplete = Boolean(checkTurnIncomplete());
     const hasComposer = Boolean(findComposerElement());
+    const preview = extractLastReplyPreview(sseActive || domGenerating);
+    const turnSeq = getTurnSeq();
     return {
       tab_id: TAB_ID,
       provider: PROVIDER,
@@ -1495,7 +1519,9 @@
       handover_msg_id: handoverMsgId,
       page_hints: pageHints,
       sse_active: sseActive,
-      turn_seq: getTurnSeq(),
+      turn_seq: turnSeq,
+      last_reply_preview: preview,
+      last_reply_turn_seq: preview ? turnSeq : 0,
       is_generating: Boolean(sseActive || domGenerating),
       is_dispatching: Boolean(isBusySending),
       has_user_draft: hasUserDraft(),
@@ -1665,6 +1691,92 @@
     await directPollFallback(localState);
   }
 
+  function installGeminiConnectorIconFallback() {
+    if (
+      PROVIDER !== "gemini" ||
+      typeof chrome === "undefined" ||
+      !chrome.runtime ||
+      typeof chrome.runtime.getURL !== "function" ||
+      !document ||
+      typeof document.addEventListener !== "function"
+    ) {
+      return;
+    }
+    let fallbackUrl = "";
+    try {
+      fallbackUrl = chrome.runtime.getURL("icon-128.png");
+    } catch (_) {
+      return;
+    }
+    if (!fallbackUrl) return;
+
+    const isRelayConnectorImg = (img) => {
+      if (!img || img.tagName !== "IMG") return false;
+      if (img.dataset && img.dataset.relayIconPatched === "1") return false;
+      const src = String(img.getAttribute("src") || img.src || "").toLowerCase();
+      const alt = String(img.getAttribute("alt") || "").toLowerCase();
+      if (src.includes("relaycore") || src.includes("relaystudio") || alt.includes("relaycore")) {
+        return true;
+      }
+      let cur = img.parentElement;
+      for (let depth = 0; cur && depth < 5; depth++, cur = cur.parentElement) {
+        const rawText = String(cur.textContent || "").replace(/\s+/g, " ").trim();
+        if (!rawText) continue;
+        if (rawText.length > 160) break;
+        if (/\brelaycore\b/i.test(rawText)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const patchBrokenImg = (img) => {
+      if (!isRelayConnectorImg(img)) return;
+      try {
+        if (img.dataset) img.dataset.relayIconPatched = "1";
+        img.removeAttribute("srcset");
+        img.src = fallbackUrl;
+        if (img.style) {
+          img.style.objectFit = "contain";
+          img.style.borderRadius = "5px";
+        }
+      } catch (_) {}
+    };
+
+    document.addEventListener(
+      "error",
+      (ev) => {
+        const target = ev && ev.target;
+        if (target && target.tagName === "IMG") {
+          patchBrokenImg(target);
+        }
+      },
+      true
+    );
+
+    let scanTimer = 0;
+    const scanBrokenImages = () => {
+      scanTimer = 0;
+      if (typeof document.querySelectorAll !== "function") return;
+      const imgs = document.querySelectorAll("img:not([data-relay-icon-patched])");
+      for (let i = 0; i < imgs.length; i++) {
+        const el = imgs[i];
+        if (el.complete && el.naturalWidth === 0) {
+          patchBrokenImg(el);
+        }
+      }
+    };
+    const scheduleScan = () => {
+      if (scanTimer) return;
+      scanTimer = setTimeout(scanBrokenImages, 180);
+    };
+
+    document.addEventListener("keyup", scheduleScan, true);
+    document.addEventListener("click", scheduleScan, true);
+    setTimeout(scanBrokenImages, 400);
+  }
+
+  installGeminiConnectorIconFallback();
   setInterval(reportStateAndPollIfNeeded, POLL_INTERVAL_MS);
   setTimeout(reportStateAndPollIfNeeded, 700);
 })();

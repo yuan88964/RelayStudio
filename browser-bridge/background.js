@@ -73,7 +73,7 @@ if (!IS_CODEX_IN_APP && typeof chrome !== "undefined" && chrome.storage && chrom
 }
 
 const tabStateCache = new Map();
-const injectedTabIds = new Set();
+const injectedTabIds = new Map();
 const openedHandoverMsgIds = new Set();
 const completedRetireIds = new Set();
 const inFlightDispatchTabs = new Set();
@@ -161,6 +161,8 @@ function upsertTabStateCache(tabIdStr, state, tabMeta) {
     page_hints: Array.isArray(s.page_hints) ? s.page_hints : [],
     sse_active: sseActive,
     turn_seq: Number.isFinite(turnSeqNum) && turnSeqNum >= 0 ? turnSeqNum : 0,
+    last_reply_preview: String(s.last_reply_preview || ""),
+    last_reply_turn_seq: Number(s.last_reply_turn_seq || 0),
     is_generating: Boolean(sseActive || domGenerating),
     is_dispatching: Boolean(s.is_dispatching),
     has_user_draft: Boolean(s.has_user_draft),
@@ -182,19 +184,21 @@ function upsertTabStateCache(tabIdStr, state, tabMeta) {
   return entry;
 }
 
-async function ensureTabScriptsInjected(tabId) {
+async function ensureTabScriptsInjected(tabId, url) {
   const tabKey = String(tabId);
-  if (injectedTabIds.has(tabKey)) {
+  const provider = providerFromUrl(url);
+  if (injectedTabIds.get(tabKey) === provider) {
     return;
   }
-  injectedTabIds.add(tabKey);
+  injectedTabIds.set(tabKey, provider);
   if (!chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
     return;
   }
-  try {
+  const mainFile = { chatgpt: "bridge-page-hook.js", gemini: "gemini-page-hook.js" }[provider];
+  if (mainFile) try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["bridge-page-hook.js"],
+      files: [mainFile],
       world: "MAIN",
     });
   } catch (_) {}
@@ -260,7 +264,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "RELAY_TAB_STATE_REPORT" && sender && sender.tab && typeof sender.tab.id === "number") {
     const tabIdStr = String(sender.tab.id);
-    injectedTabIds.add(tabIdStr);
+    injectedTabIds.set(tabIdStr, providerFromUrl(sender.tab.url));
     upsertTabStateCache(tabIdStr, msg.state || {}, sender.tab);
     sendResponse({ ok: true, shuttle_active: true, tab_id: tabIdStr });
     return false;
@@ -294,12 +298,13 @@ async function collectOpenChatGptTabs() {
     const cacheFresh = Boolean(
       cached &&
         cached.provider === providerFromUrl(t.url) &&
+        cached.url === t.url &&
         typeof cached.updated_at === "number" &&
         Date.now() - cached.updated_at <= TAB_CACHE_STALE_MS
     );
     let stateKnown = cacheFresh;
     if (!cacheFresh) {
-      await ensureTabScriptsInjected(t.id);
+      await ensureTabScriptsInjected(t.id, t.url);
       const probed = await probeTabStateWithTimeout(t.id, TAB_PROBE_TIMEOUT_MS);
       if (probed && probed.ok && probed.state) {
         cached = upsertTabStateCache(tabIdStr, probed.state, t);
@@ -308,7 +313,7 @@ async function collectOpenChatGptTabs() {
         stateKnown = false;
       }
     }
-    const safeCached = cached || {};
+    const safeCached = cached && cached.url === t.url ? cached : {};
     const url = t.url || safeCached.url || "";
     const models =
       Array.isArray(safeCached.available_models) && safeCached.available_models.length > 0
@@ -330,6 +335,8 @@ async function collectOpenChatGptTabs() {
       page_hints: Array.isArray(safeCached.page_hints) ? safeCached.page_hints : [],
       sse_active: sseActive,
       turn_seq: Number(safeCached.turn_seq || 0),
+      last_reply_preview: String(safeCached.last_reply_preview || ""),
+      last_reply_turn_seq: Number(safeCached.last_reply_turn_seq || 0),
       is_generating: isGenerating,
       is_dispatching: stateKnown ? Boolean(safeCached.is_dispatching) : false,
       has_user_draft: stateKnown ? Boolean(safeCached.has_user_draft) : false,
@@ -405,7 +412,7 @@ async function handleShuttleDispatches(dispatches) {
       // Single-flight rule (Spec v4.2 Q13): busy_or_draft releases claim back to pending immediately without blind retries.
       const attemptSendToTab = async (attemptNum = 1) => {
         try {
-          await ensureTabScriptsInjected(targetTabId);
+          await ensureTabScriptsInjected(targetTabId, tabStateCache.get(tabKey)?.url || d.handover_url);
           chrome.tabs.sendMessage(
             targetTabId,
             {
@@ -501,7 +508,7 @@ async function handleShuttleRetireActions(retireActions) {
           for (const t of matchingTabs) {
             if (!t || typeof t.id !== "number") continue;
             try {
-              await ensureTabScriptsInjected(t.id);
+              await ensureTabScriptsInjected(t.id, t.url);
               await new Promise((resolve) => {
                 chrome.tabs.sendMessage(
                   t.id,
@@ -566,7 +573,7 @@ async function handleShuttleRetireActions(retireActions) {
       typeof matchedTab.id === "number"
     ) {
       try {
-        await ensureTabScriptsInjected(matchedTab.id);
+        await ensureTabScriptsInjected(matchedTab.id, matchedTab.url);
         await new Promise((resolve) => {
           chrome.tabs.sendMessage(
             matchedTab.id,
@@ -582,7 +589,7 @@ async function handleShuttleRetireActions(retireActions) {
       cloudOk = true;
     } else if (effProvider === "chatgpt") {
       try {
-        await ensureTabScriptsInjected(carrierTab.id);
+        await ensureTabScriptsInjected(carrierTab.id, carrierTab.url);
         const archResp = await new Promise((resolve) => {
           chrome.tabs.sendMessage(
             carrierTab.id,
